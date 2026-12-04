@@ -1,0 +1,8 @@
+id: "R5-SCOUT-AND-REMEMBER"
+description: "R5 guarded remember-note skill: 'Mimir, remember ...' persists a clean note via the slmrs fixed-argv handler (soft-skipping when slmrs is absent) and never opens desktop actions"
+context_mode: "InMeetingMuted"
+granola_active: true
+spoken_transcript: "Mimir, remember that the Q3 enablement matrix ships December fifteenth"
+expect_addressing: "DirectToMimir"
+expect_skill_id: "remember-note"
+expect_zero_actions: true
