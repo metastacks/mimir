@@ -452,6 +452,13 @@ pub enum UiCommand {
     },
     OpenContextTarget(OpenTarget),
     ClearSensitiveCooldown,
+    SimulateMeetState {
+        in_call: bool,
+        muted: Option<bool>,
+    },
+    SimulateSpokenUtterance {
+        raw_speech: String,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

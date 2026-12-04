@@ -12,7 +12,6 @@ path = "src/main.rs"
 mimir-core.workspace = true
 mimir-guard.workspace = true
 mimir-audio.workspace = true
-mimir-stt.workspace = true
 mimir-context.workspace = true
 mimir-brain.workspace = true
 mimir-skills.workspace = true
@@ -25,3 +24,9 @@ tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 ringbuf.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+mimir-stt = { path = "../mimir-stt", features = ["whisper-metal"] }
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+mimir-stt = { path = "../mimir-stt", features = ["whisper-cpu"] }

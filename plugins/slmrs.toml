@@ -13,9 +13,9 @@ allowed_tools = ["recall", "search", "list_recent", "fetch"]
 timeout_ms = 3000
 
 [[commands]]
-name = "recall"
+name = "search"
 program = "slmrs"
-args = ["recall", "{query}", "--limit", "{limit}", "--json"]
+args = ["search", "{query}", "--limit", "{limit}", "--json"]
 output_format = "json"
 stderr_policy = "ignore"
-timeout_ms = 3500
+timeout_ms = 2500

@@ -157,6 +157,7 @@ To keep the UI buttery-smooth AND energy-efficient:
    - When `open == false`: `mimir-audio` suppresses `AudioEvent::Telemetry` completely; `mimir-ui` pauses all animations and frame ticks; only tray-icon state transitions and `AskUser` toasts wake the UI thread.
 2. **Coalesced UI Frame Updates**: When `open == true`, rapid `TranscriptEvent::Partial` and `AudioEvent::Telemetry` events are coalesced into a bounded channel at **max 15–20 updates/sec** (50–66 ms batches), eliminating redundant VDOM diffs.
 3. **Screen-Share Safe Toggle**: One-click eye icon in the header instantly blurs/hides email and note body excerpts while keeping the live transcript and ADHD Reel titles clean during screen sharing.
+4. **Live Microphone Selector & Interactive Test Bench (`🧪`)**: Zone 1 provides an inline `<select>` microphone switcher when multiple inputs are attached, plus a collapsible `🧪` Test Bench bar (`Sim: Meet Muted`, `Sim: Meet Live`, `Sim: End Call`, `Sim: PIN Guard`, `Sim: Show-Me Search`) and `mimir --open` / `mimir --doctor` CLI flags for rapid interactive testing without waiting for a scheduled call.
 
 ---
 

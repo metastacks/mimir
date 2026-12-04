@@ -411,6 +411,168 @@ pub mod onnx_parakeet {
     }
 }
 
+pub const DEFAULT_WHISPER_MODEL_FILENAME: &str = "ggml-base.en.bin";
+pub const DEFAULT_WHISPER_MODEL_URL: &str =
+    "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.en.bin";
+
+/// Downloads `ggml-base.en.bin` (~142 MB) atomically into `models_dir` if not already cached (`REQ-STT-04`).
+pub async fn ensure_default_whisper_model(models_dir: &Path) -> Result<PathBuf> {
+    use tokio::io::AsyncWriteExt;
+
+    tokio::fs::create_dir_all(models_dir).await?;
+    let final_path = models_dir.join(DEFAULT_WHISPER_MODEL_FILENAME);
+    if final_path.is_file() {
+        if let Ok(meta) = tokio::fs::metadata(&final_path).await {
+            if meta.len() > 50_000_000 {
+                return Ok(final_path);
+            }
+        }
+    }
+
+    let tmp_path = models_dir.join(format!("{DEFAULT_WHISPER_MODEL_FILENAME}.part"));
+    let client = reqwest::Client::new();
+    let mut resp = client
+        .get(DEFAULT_WHISPER_MODEL_URL)
+        .send()
+        .await?
+        .error_for_status()?;
+
+    let mut file = tokio::fs::File::create(&tmp_path).await?;
+    while let Some(chunk) = resp.chunk().await? {
+        file.write_all(&chunk).await?;
+    }
+    file.flush().await?;
+    drop(file);
+
+    tokio::fs::rename(&tmp_path, &final_path).await?;
+    Ok(final_path)
+}
+
+#[cfg(any(feature = "whisper-metal", feature = "whisper-cpu"))]
+pub mod whisper_local {
+    use super::*;
+    use std::sync::Mutex;
+    use transcribe_rs::whisper_cpp::{WhisperEngine, WhisperInferenceParams, WhisperLoadParams};
+
+    struct RollingBuffer {
+        samples: Vec<f32>,
+        samples_since_last_preview: usize,
+    }
+
+    /// Apple Silicon Metal-accelerated local `whisper.cpp` STT engine (`SPEC-02`).
+    pub struct WhisperLocalSttEngine {
+        engine: Mutex<WhisperEngine>,
+        rolling: Mutex<HashMap<String, RollingBuffer>>,
+    }
+
+    impl WhisperLocalSttEngine {
+        pub fn load(model_path: &Path) -> Result<Self> {
+            let params = WhisperLoadParams {
+                use_gpu: cfg!(feature = "whisper-metal"),
+                flash_attn: true,
+                ..Default::default()
+            };
+            let engine = WhisperEngine::load_with_params(model_path, params)
+                .map_err(|e| anyhow::anyhow!("loading Whisper Metal model {}: {e}", model_path.display()))?;
+            Ok(Self {
+                engine: Mutex::new(engine),
+                rolling: Mutex::new(HashMap::new()),
+            })
+        }
+    }
+
+    #[async_trait]
+    impl SttEngine for WhisperLocalSttEngine {
+        fn id(&self) -> &str {
+            if cfg!(feature = "whisper-metal") {
+                "whisper-metal"
+            } else {
+                "whisper-cpu"
+            }
+        }
+
+        fn supports_streaming(&self) -> bool {
+            true
+        }
+
+        async fn feed_frame(
+            &self,
+            utterance_id: &UtteranceId,
+            pcm_16k: &[f32],
+        ) -> Result<Option<String>> {
+            let maybe_snapshot = {
+                let mut map = self.rolling.lock().expect("rolling mutex");
+                let entry = map
+                    .entry(utterance_id.as_str().to_string())
+                    .or_insert_with(|| RollingBuffer {
+                        samples: Vec::with_capacity(16_000 * 8),
+                        samples_since_last_preview: 0,
+                    });
+                entry.samples.extend_from_slice(pcm_16k);
+                entry.samples_since_last_preview += pcm_16k.len();
+                // Run fast partial preview every ~1.25s of newly spoken audio after initial pre-roll.
+                if entry.samples_since_last_preview >= 20_000 && entry.samples.len() >= 24_000 {
+                    entry.samples_since_last_preview = 0;
+                    // Keep last 8s for responsive partial preview.
+                    let start = entry.samples.len().saturating_sub(16_000 * 8);
+                    Some(entry.samples[start..].to_vec())
+                } else {
+                    None
+                }
+            };
+
+            let Some(window) = maybe_snapshot else {
+                return Ok(None);
+            };
+            let params = WhisperInferenceParams {
+                language: Some("en".to_string()),
+                ..Default::default()
+            };
+            let mut guard = self.engine.lock().expect("whisper mutex");
+            let res = guard
+                .transcribe_with(&window, &params)
+                .map_err(|e| anyhow::anyhow!("Whisper partial error: {e}"))?;
+            let text = res.text.trim().to_string();
+            if text.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(text))
+            }
+        }
+
+        async fn finalize(
+            &self,
+            utterance_id: &UtteranceId,
+            full_pcm_16k: &[f32],
+            hint_vocab: &[String],
+        ) -> Result<RawSttOutput> {
+            self.rolling
+                .lock()
+                .expect("rolling mutex")
+                .remove(utterance_id.as_str());
+
+            let t0 = std::time::Instant::now();
+            let prompt = (!hint_vocab.is_empty()).then(|| hint_vocab.join(", "));
+            let params = WhisperInferenceParams {
+                language: Some("en".to_string()),
+                initial_prompt: prompt,
+                ..Default::default()
+            };
+            let mut guard = self.engine.lock().expect("whisper mutex");
+            let res = guard
+                .transcribe_with(full_pcm_16k, &params)
+                .map_err(|e| anyhow::anyhow!("Whisper finalize error: {e}"))?;
+
+            Ok(RawSttOutput {
+                text: res.text.trim().to_string(),
+                language: "en".to_string(),
+                words: Vec::new(),
+                inference_ms: t0.elapsed().as_millis() as u32,
+            })
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

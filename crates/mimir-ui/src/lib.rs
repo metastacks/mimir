@@ -363,7 +363,13 @@ pub fn build_menubar_rgba_icon(state: MenuBarState) -> Icon {
 }
 
 /// Launches the Dioxus 0.7 macOS Menu Bar + Top-Right Popover HUD (`SPEC-07`).
-pub fn launch_menubar_hud(bus: EventBus, width: u32, height: u32, start_pinned: bool) {
+pub fn launch_menubar_hud(
+    bus: EventBus,
+    width: u32,
+    height: u32,
+    start_pinned: bool,
+    available_mics: Vec<String>,
+) {
     let window_builder = WindowBuilder::new()
         .with_title("Mimir")
         .with_decorations(false)
@@ -377,25 +383,33 @@ pub fn launch_menubar_hud(bus: EventBus, width: u32, height: u32, start_pinned: 
         .with_window(window_builder)
         .with_close_behaviour(WindowCloseBehaviour::WindowHides);
 
+    if start_pinned {
+        bus.set_ui_visible(true);
+    }
+
     dioxus::LaunchBuilder::desktop()
         .with_cfg(cfg)
-        .with_context((bus, width, height, start_pinned))
+        .with_context((bus, width, height, start_pinned, available_mics))
         .launch(MimirHudApp);
 }
 
 #[component]
 fn MimirHudApp() -> Element {
-    let (bus, full_width, full_height, start_pinned) =
-        use_context::<(EventBus, u32, u32, bool)>();
+    let (bus, full_width, full_height, start_pinned, available_mics) =
+        use_context::<(EventBus, u32, u32, bool, Vec<String>)>();
     let win = use_window();
 
     let mut hud = use_signal(|| {
         let mut m = HudStateModel::default();
         m.visible = start_pinned;
         m.pinned = start_pinned;
+        if let Some(first_mic) = available_mics.first() {
+            m.active_mic_name = first_mic.clone();
+        }
         m
     });
     let mut input_draft = use_signal(String::new);
+    let mut show_test_bar = use_signal(|| false);
 
     // Initialize native menu bar icon + right-click native menu (`tray-icon` + `muda`).
     use_hook({
@@ -616,6 +630,18 @@ fn MimirHudApp() -> Element {
                     div {
                         style: "display: flex; gap: 4px;",
                         button {
+                            style: if *show_test_bar.read() {
+                                "background: rgba(167, 139, 250, 0.25); color: #c4b5fd; border: none; border-radius: 6px; padding: 3px 6px; font-size: 11px; cursor: pointer;"
+                            } else {
+                                "background: rgba(255,255,255,0.08); color: #e2e8f0; border: none; border-radius: 6px; padding: 3px 6px; font-size: 11px; cursor: pointer;"
+                            },
+                            onclick: move |_| {
+                                let cur = *show_test_bar.read();
+                                show_test_bar.set(!cur);
+                            },
+                            "🧪"
+                        }
+                        button {
                             style: "background: rgba(255,255,255,0.08); color: #e2e8f0; border: none; \
                                     border-radius: 6px; padding: 3px 7px; font-size: 11px; cursor: pointer;",
                             onclick: move |_| {
@@ -666,10 +692,35 @@ fn MimirHudApp() -> Element {
                     }
                 }
 
-                // Event-batched lightweight SVG audio bar visualizer (0% GPU when hidden)
+                // Event-batched lightweight SVG audio bar visualizer + live mic selector
                 div {
-                    style: "display: flex; align-items: center; justify-content: space-between; margin-top: 6px; font-size: 11px; color: #94a3b8;",
-                    span { "🎙 {snap.active_mic_name}" }
+                    style: "display: flex; align-items: center; justify-content: space-between; margin-top: 6px; font-size: 11px; color: #94a3b8; gap: 8px;",
+                    if available_mics.len() > 1 {
+                        {
+                            let bus_mic = bus.clone();
+                            rsx! {
+                                select {
+                                    style: "background: rgba(15,23,42,0.85); color: #cbd5e1; border: 1px solid rgba(148,163,184,0.25); \
+                                            border-radius: 5px; padding: 2px 5px; font-size: 11px; max-width: 240px;",
+                                    onchange: move |e| {
+                                        let chosen = e.value();
+                                        hud.write().active_mic_name = chosen.clone();
+                                        bus_mic.publish(MimirEvent::Ui(UiCommand::SelectMicrophone { device_uid: chosen }));
+                                    },
+                                    for mic in available_mics.iter() {
+                                        option {
+                                            key: "{mic}",
+                                            value: "{mic}",
+                                            selected: *mic == snap.active_mic_name,
+                                            "🎙 {mic}"
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        span { "🎙 {snap.active_mic_name}" }
+                    }
                     div {
                         style: "display: flex; align-items: flex-end; gap: 2px; height: 14px;",
                         for (idx, level) in snap.rms_bars.iter().enumerate() {
@@ -681,6 +732,62 @@ fn MimirHudApp() -> Element {
                                         key: "{idx}",
                                         style: "display: inline-block; width: 3px; height: {h_px}px; background: {bar_col}; border-radius: 2px;",
                                     }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Optional collapsible interactive Test Bench (`🧪`) for instant live scenario verification
+                if *show_test_bar.read() {
+                    {
+                        let bus_t1 = bus.clone();
+                        let bus_t2 = bus.clone();
+                        let bus_t3 = bus.clone();
+                        let bus_t4 = bus.clone();
+                        let bus_t5 = bus.clone();
+                        rsx! {
+                            div {
+                                style: "margin-top: 8px; padding-top: 7px; border-top: 1px dashed rgba(148,163,184,0.2); \
+                                        display: flex; flex-wrap: wrap; gap: 4px; font-size: 10.5px;",
+                                button {
+                                    style: "background: rgba(245,158,11,0.2); color: #fcd34d; border: none; border-radius: 5px; padding: 3px 6px; cursor: pointer;",
+                                    onclick: move |_| {
+                                        bus_t1.publish(MimirEvent::Ui(UiCommand::SimulateMeetState { in_call: true, muted: Some(true) }));
+                                    },
+                                    "Sim: Meet Muted"
+                                }
+                                button {
+                                    style: "background: rgba(16,185,129,0.2); color: #6ee7b7; border: none; border-radius: 5px; padding: 3px 6px; cursor: pointer;",
+                                    onclick: move |_| {
+                                        bus_t2.publish(MimirEvent::Ui(UiCommand::SimulateMeetState { in_call: true, muted: Some(false) }));
+                                    },
+                                    "Sim: Meet Live"
+                                }
+                                button {
+                                    style: "background: rgba(148,163,184,0.16); color: #cbd5e1; border: none; border-radius: 5px; padding: 3px 6px; cursor: pointer;",
+                                    onclick: move |_| {
+                                        bus_t3.publish(MimirEvent::Ui(UiCommand::SimulateMeetState { in_call: false, muted: None }));
+                                    },
+                                    "Sim: End Call"
+                                }
+                                button {
+                                    style: "background: rgba(239,68,68,0.2); color: #fca5a5; border: none; border-radius: 5px; padding: 3px 6px; cursor: pointer;",
+                                    onclick: move |_| {
+                                        bus_t4.publish(MimirEvent::Ui(UiCommand::SimulateSpokenUtterance {
+                                            raw_speech: "Hold on, my PIN is four eight two nine".to_string(),
+                                        }));
+                                    },
+                                    "Sim: PIN Guard"
+                                }
+                                button {
+                                    style: "background: rgba(56,189,248,0.2); color: #7dd3fc; border: none; border-radius: 5px; padding: 3px 6px; cursor: pointer;",
+                                    onclick: move |_| {
+                                        bus_t5.publish(MimirEvent::Ui(UiCommand::SimulateSpokenUtterance {
+                                            raw_speech: "Mimir, show me Rust Dioxus desktop tray icon".to_string(),
+                                        }));
+                                    },
+                                    "Sim: Show-Me Search"
                                 }
                             }
                         }

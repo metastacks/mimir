@@ -6,7 +6,9 @@ license.workspace = true
 
 [features]
 default = []
-local-onnx = ["dep:transcribe-rs"]
+local-onnx = ["dep:transcribe-rs", "transcribe-rs/ort-coreml"]
+whisper-metal = ["dep:transcribe-rs", "transcribe-rs/whisper-metal"]
+whisper-cpu = ["dep:transcribe-rs", "transcribe-rs/whisper-cpp"]
 
 [dependencies]
 mimir-core.workspace = true
@@ -14,6 +16,7 @@ mimir-guard.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
 tokio.workspace = true
+reqwest.workspace = true
 sha2.workspace = true
 hex.workspace = true
-transcribe-rs = { version = "0.3.12", optional = true, features = ["ort-coreml"] }
+transcribe-rs = { version = "0.3.12", optional = true }

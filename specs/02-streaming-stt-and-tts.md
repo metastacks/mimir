@@ -27,7 +27,7 @@ Convert live speech segments from `mimir-audio` into **low-latency partial capti
 - `REQ-STT-01`: The default MVP STT pipeline MUST run **100% locally on Apple Silicon** with zero mandatory cloud STT cost and full offline capability.
 - `REQ-STT-02`: Streaming partial transcripts MUST appear in the UI within **≤ 500 ms** of spoken words during active speech, and finalized utterance transcripts MUST complete within **≤ 1.2 s** of end-of-speech for typical 2–15 s utterances.
 - `REQ-STT-03`: The STT subsystem MUST abstract engines behind a `SttEngine` trait so local models (`Parakeet TDT`, `Moonshine`, `Whisper`) and optional cloud streaming providers (`Deepgram`, `Gemini Live`) can be swapped via configuration without altering downstream crates.
-- `REQ-STT-04`: Model downloads and integrity verification (SHA-256) MUST be managed cleanly on first run into Mimir's local model cache directory, with clear progress reported to the UI.
+- `REQ-STT-04`: Model downloads and integrity verification (SHA-256) MUST be managed cleanly on first run into Mimir's local model cache directory (`~/Library/Application Support/Mimir/models/ggml-base.en.bin` via automatic background bootstrap + hot-swap or `mimir --download-model`), with clear progress reported to the UI.
 - `REQ-TTS-01`: Define a forward-compatible `TtsEngine` trait (stubbed/optional in MVP, active Post-MVP) so Mimir can later speak concise responses into your headphones when explicitly enabled (never playing audio aloud during an unmuted meeting).
 
 ---

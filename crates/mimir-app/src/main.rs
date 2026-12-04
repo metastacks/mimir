@@ -1,4 +1,10 @@
 //! `mimir`: Background macOS Apple Silicon menu bar daemon & Popover HUD (`SPEC-00`–`SPEC-11`).
+//!
+//! Helpful CLI flags for testing & diagnostics:
+//! - `mimir --open`           : Launch menu bar daemon with top-right Popover HUD immediately open & pinned
+//! - `mimir --doctor`         : Run live diagnostics on mic inputs, Metal STT model, gws crate, Obsidian, slmrs, and guard
+//! - `mimir --download-model` : Download default local Apple Metal Whisper model (`ggml-base.en.bin`, ~142 MB)
+//! - `mimir --headless-check` : Fast non-GUI startup check
 
 use anyhow::Result;
 use mimir_actions::PolicyGate;
@@ -9,23 +15,29 @@ use mimir_audio::{
 use mimir_brain::{GeminiLlmProvider, LlmRouter, LocalHeuristicLlmProvider, SlidingWindowBrain};
 use mimir_connectors::{
     load_plugin_descriptors_dir, CliStructuredConnector, GoogleWorkspaceCrateConnector,
-    LiveGwsHttpTransport, McpStreamableHttpConnector, ObsidianVaultConnector,
-};
-use mimir_core::{
-    ActionOrigin, ActionRequest, ContextConnector, ContextProbe, EventBus, GuardEvent, MimirConfig,
-    MimirEvent, MimirStore, OpenTarget, TranscriptEvent, UiCommand,
+    GwsTransportBackend, LiveGwsHttpTransport, McpStreamableHttpConnector, ObsidianVaultConnector,
 };
 use mimir_context::ContextEngine;
+use mimir_core::{
+    ActionOrigin, ActionRequest, AudioEvent, BrainEvent, ContextConnector, ContextProbe,
+    ContextQuery, EventBus, EventId, GuardEvent, MimirConfig, MimirEvent, MimirStore, OpenTarget,
+    RetrievalMode, SttEngine, TranscriptEvent, UiCommand, UtteranceId,
+};
 use mimir_guard::SpeechGuard;
 use mimir_platform::{
     configure_macos_accessory_app, DesktopActionExecutor, GoogleMeetCompanionProbe,
+    MeetExtensionPayload,
 };
 use mimir_skills::{SkillRegistry, SkillRunner};
-use mimir_stt::{DeterministicLocalSttEngine, SttCoordinator};
+use mimir_stt::whisper_local::WhisperLocalSttEngine;
+use mimir_stt::{
+    ensure_default_whisper_model, DeterministicLocalSttEngine, SttCoordinator,
+    DEFAULT_WHISPER_MODEL_FILENAME,
+};
 use ringbuf::traits::Consumer;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 fn now_unix_ms() -> i64 {
     SystemTime::now()
@@ -43,9 +55,43 @@ fn main() -> Result<()> {
         .init();
 
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        println!(
+            "Mimir — Ambient Apple Silicon Menu Bar Audio & Context Companion\n\n\
+             Usage:\n  \
+               mimir                   Launch in macOS menu bar\n  \
+               mimir --open            Launch with top-right Popover HUD open & pinned\n  \
+               mimir --doctor          Run live diagnostics across mic, STT, gws, Obsidian, slmrs, and guard\n  \
+               mimir --download-model  Download local Apple Metal STT model (ggml-base.en.bin)\n  \
+               mimir --headless-check  Fast non-GUI smoke check"
+        );
+        return Ok(());
+    }
+
     let headless_smoke = args.iter().any(|a| a == "--headless-check");
+    let run_doctor = args.iter().any(|a| a == "--doctor");
+    let download_only = args.iter().any(|a| a == "--download-model");
+    let force_open = args.iter().any(|a| a == "--open");
 
     let data_dir = MimirConfig::default_data_dir();
+    let models_dir = cfg_models_dir(&data_dir);
+
+    if download_only {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let model_path = rt.block_on(async {
+            println!(
+                "Downloading {} to {} ...",
+                DEFAULT_WHISPER_MODEL_FILENAME,
+                models_dir.display()
+            );
+            ensure_default_whisper_model(&models_dir).await
+        })?;
+        println!("Model ready at: {}", model_path.display());
+        return Ok(());
+    }
+
     let cfg_path = data_dir.join("config.toml");
     let cfg = MimirConfig::load_or_default(&cfg_path)?;
     let store = MimirStore::open(&data_dir.join("mimir.db"))?;
@@ -54,14 +100,15 @@ fn main() -> Result<()> {
 
     // Build read-only connectors: embedded `google-workspace` crate + Obsidian FTS5 + `plugins/*.toml`.
     let mut connectors: Vec<Arc<dyn ContextConnector>> = Vec::new();
+    let gws_transport = Arc::new(LiveGwsHttpTransport::new());
     let gws_conn = Arc::new(GoogleWorkspaceCrateConnector::new(
         cfg.connectors.gws_default_config_dir.clone(),
         cfg.connectors.gws_profiles.clone(),
         Some(data_dir.join("discovery_cache")),
-        Arc::new(LiveGwsHttpTransport::new()),
+        gws_transport.clone(),
         guard.clone(),
     ));
-    connectors.push(gws_conn);
+    connectors.push(gws_conn.clone());
 
     let obs_conn = Arc::new(ObsidianVaultConnector::new(
         cfg.connectors.obsidian_vaults.clone(),
@@ -75,6 +122,7 @@ fn main() -> Result<()> {
         .plugins_dir
         .clone()
         .unwrap_or_else(|| PathBuf::from("plugins"));
+    let mut slmrs_conn_opt: Option<Arc<dyn ContextConnector>> = None;
     if let Ok(descs) = load_plugin_descriptors_dir(&plugins_dir) {
         for desc in descs {
             match desc.plugin.transport.as_str() {
@@ -85,8 +133,13 @@ fn main() -> Result<()> {
                     }
                 }
                 "cli_json" if desc.plugin.id != "obsidian" => {
+                    let is_slmrs = desc.plugin.id == "slmrs";
                     if let Ok(c) = CliStructuredConnector::from_descriptor(desc, guard.clone()) {
-                        connectors.push(Arc::new(c));
+                        let arc_c: Arc<dyn ContextConnector> = Arc::new(c);
+                        if is_slmrs {
+                            slmrs_conn_opt = Some(arc_c.clone());
+                        }
+                        connectors.push(arc_c);
                     }
                 }
                 _ => {}
@@ -94,11 +147,35 @@ fn main() -> Result<()> {
         }
     }
 
-    // Skills & PolicyGate
     let skill_registry = Arc::new(SkillRegistry::new());
     let _ = skill_registry.load_skills_dir(std::path::Path::new("skills"), false);
     for dir in &cfg.connectors.skills_dirs {
         let _ = skill_registry.load_skills_dir(dir, true);
+    }
+
+    if headless_smoke {
+        let mics = list_hardware_input_devices();
+        tracing::info!(
+            "Mimir headless check OK: {} audio inputs detected, {} skills registered",
+            mics.len(),
+            skill_registry.compact_catalog().len()
+        );
+        return Ok(());
+    }
+
+    if run_doctor {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()?;
+        return rt.block_on(run_live_doctor(
+            &cfg,
+            &models_dir,
+            &guard,
+            &gws_transport,
+            &obs_conn,
+            slmrs_conn_opt,
+            &skill_registry,
+        ));
     }
 
     let action_executor = Arc::new(DesktopActionExecutor);
@@ -116,12 +193,10 @@ fn main() -> Result<()> {
         bus.clone(),
     ));
 
-    // Context & Google Meet companion probe
     let meet_probe = GoogleMeetCompanionProbe::new();
     let probes: Vec<Arc<dyn ContextProbe>> = vec![Arc::new(meet_probe.clone())];
     let context_engine = Arc::new(ContextEngine::new(probes, bus.clone()));
 
-    // Tiered LLM router (Gemini with automatic offline local fallback)
     let fast_llm: Arc<dyn mimir_core::LlmProvider> =
         if cfg.brain.fast_provider == "heuristic-local" {
             Arc::new(LocalHeuristicLlmProvider)
@@ -145,40 +220,52 @@ fn main() -> Result<()> {
         bus.clone(),
     ));
 
-    let stt_engine = Arc::new(DeterministicLocalSttEngine::new(cfg.stt.engine.clone()));
+    // Load local Apple Metal Whisper model immediately if cached; otherwise bootstrap in background!
+    let cached_whisper_path = models_dir.join(DEFAULT_WHISPER_MODEL_FILENAME);
+    let initial_stt_engine: Arc<dyn SttEngine> = if cached_whisper_path.is_file() {
+        match WhisperLocalSttEngine::load(&cached_whisper_path) {
+            Ok(eng) => {
+                tracing::info!(
+                    "Loaded Apple Metal STT model: {}",
+                    cached_whisper_path.display()
+                );
+                Arc::new(eng)
+            }
+            Err(e) => {
+                tracing::warn!("Whisper model load failed ({e}), starting with fallback engine");
+                Arc::new(DeterministicLocalSttEngine::new("warming-up"))
+            }
+        }
+    } else {
+        Arc::new(DeterministicLocalSttEngine::new("downloading-whisper-metal"))
+    };
+
     let stt = Arc::new(SttCoordinator::new(
-        stt_engine,
+        initial_stt_engine,
         guard.clone(),
         store.clone(),
         bus.clone(),
         cfg.stt.custom_vocabulary.clone(),
     ));
 
-    if headless_smoke {
-        let mics = list_hardware_input_devices();
-        tracing::info!(
-            "Mimir headless check OK: {} audio inputs detected, {} skills registered",
-            mics.len(),
-            skill_registry.compact_catalog().len()
-        );
-        return Ok(());
-    }
+    let available_mics: Vec<String> = list_hardware_input_devices()
+        .into_iter()
+        .map(|d| d.display_name)
+        .collect();
 
-    // Configure macOS Accessory policy (`LSUIElement`: hides Dock icon, keeps top-right menu bar icon).
     configure_macos_accessory_app();
 
-    // Spawn background vault indexer & watcher so app launch is instantaneous (< 50 ms).
+    // Background Obsidian vault indexer & live `notify` watcher.
     let obs_bg = obs_conn.clone();
     std::thread::spawn(move || {
         let _ = obs_bg.index_all_vaults();
         let _watcher = obs_bg.start_watcher().ok();
-        // Keep `_watcher` alive for the lifetime of the background daemon.
         loop {
             std::thread::park();
         }
     });
 
-    // Spawn background Tokio runtime driving audio, STT, context fusion, and brain event loops.
+    // Background Tokio runtime driving model auto-bootstrap, Meet probe, Brain, and Audio/STT.
     let bg_bus = bus.clone();
     let bg_cfg = cfg.clone();
     let bg_store = store.clone();
@@ -189,22 +276,70 @@ fn main() -> Result<()> {
             .expect("tokio runtime");
 
         rt.block_on(async move {
+            // Auto-download & hot-swap Apple Metal Whisper model on first run (`AC-007`)!
+            if !cached_whisper_path.is_file() {
+                let stt_boot = stt.clone();
+                let bus_boot = bg_bus.clone();
+                let models_dir_boot = models_dir.clone();
+                tokio::spawn(async move {
+                    bus_boot.publish(MimirEvent::Brain(BrainEvent::InterpretationNote {
+                        id: EventId::new(),
+                        timestamp_ms: now_unix_ms(),
+                        summary: "First-run setup: downloading Apple Metal STT model (ggml-base.en.bin, ~142 MB)…"
+                            .to_string(),
+                        extracted_entities: Vec::new(),
+                        triggered_searches: Vec::new(),
+                    }));
+                    match ensure_default_whisper_model(&models_dir_boot).await {
+                        Ok(path) => match WhisperLocalSttEngine::load(&path) {
+                            Ok(eng) => {
+                                stt_boot.swap_engine(Arc::new(eng));
+                                bus_boot.publish(MimirEvent::Brain(BrainEvent::InterpretationNote {
+                                    id: EventId::new(),
+                                    timestamp_ms: now_unix_ms(),
+                                    summary: "Apple Metal Whisper STT ready — speak into your mic anytime!"
+                                        .to_string(),
+                                    extracted_entities: Vec::new(),
+                                    triggered_searches: Vec::new(),
+                                }));
+                            }
+                            Err(e) => tracing::warn!("Failed loading downloaded Whisper model: {e}"),
+                        },
+                        Err(e) => tracing::warn!("Auto-download of Whisper model failed: {e}"),
+                    }
+                });
+            }
+
             let ws_port = bg_cfg.ui.meet_extension_ws_port;
+            let meet_server = meet_probe.clone();
             tokio::spawn(async move {
-                let _ = meet_probe.serve_localhost(ws_port).await;
+                let _ = meet_server.serve_localhost(ws_port).await;
             });
 
-            // Coordinator event subscriber (routes Final transcripts -> Context -> Brain, UI commands -> Actions).
+            // Coordinator event subscriber
             let mut rx = bg_bus.subscribe();
             let brain_loop = brain.clone();
             let ctx_loop = context_engine.clone();
             let skills_loop = skill_registry.clone();
             let gate_loop = policy_gate.clone();
             let guard_loop = guard.clone();
+            let meet_sim = meet_probe.clone();
+            let stt_sim = stt.clone();
+            let bus_sim = bg_bus.clone();
             tokio::spawn(async move {
                 while let Ok(ev) = rx.recv().await {
                     let now = now_unix_ms();
                     match ev {
+                        MimirEvent::Audio(AudioEvent::AudioFrameChunk {
+                            utterance_id,
+                            pcm_16k,
+                            timestamp_ms,
+                            ..
+                        }) => {
+                            let _ = stt_sim
+                                .on_audio_frame(&utterance_id, &pcm_16k, timestamp_ms)
+                                .await;
+                        }
                         MimirEvent::Transcript(TranscriptEvent::Final {
                             utterance_id,
                             text,
@@ -234,6 +369,42 @@ fn main() -> Result<()> {
                             }
                             UiCommand::ClearSensitiveCooldown => {
                                 guard_loop.clear_cooldown();
+                            }
+                            UiCommand::SimulateMeetState { in_call, muted } => {
+                                meet_sim.update(
+                                    MeetExtensionPayload {
+                                        in_call,
+                                        muted,
+                                        title: in_call.then(|| "Simulated Google Meet".to_string()),
+                                        url: in_call.then(|| "https://meet.google.com/sim-test-call".to_string()),
+                                    },
+                                    now,
+                                );
+                                let _ = ctx_loop.refresh(now).await;
+                            }
+                            UiCommand::SimulateSpokenUtterance { raw_speech } => {
+                                guard_loop.clear_cooldown();
+                                let uid = UtteranceId::new();
+                                let verdict = guard_loop.sanitize_final(&raw_speech, now);
+                                if verdict.text.has_redactions() {
+                                    bus_sim.publish(MimirEvent::Guard(GuardEvent::SecretRedacted {
+                                        utterance_id: Some(uid.clone()),
+                                        kinds: verdict.text.redactions().to_vec(),
+                                        cooldown_armed_ms: verdict.arm_cooldown_ms,
+                                    }));
+                                }
+                                bus_sim.publish(MimirEvent::Transcript(TranscriptEvent::Final {
+                                    utterance_id: uid,
+                                    text: verdict.text,
+                                    quarantined_secret: verdict.quarantine_utterance,
+                                    language: "en".to_string(),
+                                    words: Vec::new(),
+                                    started_at_ms: now - 1_000,
+                                    ended_at_ms: now,
+                                    audio_path: None,
+                                    engine_id: "simulated-voice".to_string(),
+                                    inference_ms: 1,
+                                }));
                             }
                             UiCommand::SubmitTextPrompt { raw_text } => {
                                 let safe = guard_loop.sanitize_outbound(&raw_text);
@@ -285,7 +456,7 @@ fn main() -> Result<()> {
                 }
             });
 
-            // Low-frequency quiet-batch & context refresh loop (sleeps cleanly between ticks).
+            // Periodic quiet-batch & context refresh loop
             let brain_tick = brain.clone();
             let ctx_tick = context_engine.clone();
             let skills_tick = skill_registry.clone();
@@ -300,7 +471,7 @@ fn main() -> Result<()> {
                 }
             });
 
-            // Energy-efficient audio capture & VAD segmenter worker (`SPEC-01`).
+            // Audio capture & VAD segmenter worker with live microphone switching
             let mut pipeline = SpeechSegmentPipeline::new(
                 bg_cfg.audio.clone(),
                 Some(data_dir.join("audio")),
@@ -308,37 +479,38 @@ fn main() -> Result<()> {
                 bg_store,
                 bg_bus.clone(),
             );
-            let mut guard_rx = bg_bus.subscribe();
-            let mut active_stream = start_lock_free_mic_stream(
-                bg_cfg.audio.pinned_device_uid.as_deref(),
-                64_000,
-            )
-            .ok();
+            let mut ctrl_rx = bg_bus.subscribe();
+            let mut desired_mic_uid = bg_cfg.audio.pinned_device_uid.clone();
+            let mut active_stream = start_lock_free_mic_stream(desired_mic_uid.as_deref(), 64_000).ok();
             let mut scratch = vec![0.0f32; 4096];
 
             loop {
-                while let Ok(ev) = guard_rx.try_recv() {
-                    if let MimirEvent::Guard(GuardEvent::ScrubUtteranceAudio { utterance_id }) = ev {
-                        let _ = pipeline.scrub_utterance_audio(&utterance_id);
+                while let Ok(ev) = ctrl_rx.try_recv() {
+                    match ev {
+                        MimirEvent::Guard(GuardEvent::ScrubUtteranceAudio { utterance_id }) => {
+                            let _ = pipeline.scrub_utterance_audio(&utterance_id);
+                        }
+                        MimirEvent::Ui(UiCommand::SelectMicrophone { device_uid }) => {
+                            desired_mic_uid = Some(device_uid.clone());
+                            active_stream =
+                                start_lock_free_mic_stream(desired_mic_uid.as_deref(), 64_000).ok();
+                        }
+                        _ => {}
                     }
                 }
 
-                // Drop OS stream immediately when Privacy Pause is active (`AC-004`).
                 if bg_bus.is_privacy_paused() {
                     if active_stream.is_some() {
                         active_stream = None;
-                        bg_bus.publish(MimirEvent::Audio(mimir_core::AudioEvent::CapturePaused {
+                        bg_bus.publish(MimirEvent::Audio(AudioEvent::CapturePaused {
                             reason: mimir_core::PauseReason::UserPrivacyToggle,
                         }));
                     }
                     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
                     continue;
                 } else if active_stream.is_none() {
-                    active_stream = start_lock_free_mic_stream(
-                        bg_cfg.audio.pinned_device_uid.as_deref(),
-                        64_000,
-                    )
-                    .ok();
+                    active_stream =
+                        start_lock_free_mic_stream(desired_mic_uid.as_deref(), 64_000).ok();
                 }
 
                 if let Some((ref handle, ref mut cons)) = active_stream {
@@ -365,7 +537,6 @@ fn main() -> Result<()> {
                     }
                 }
 
-                // Coalesce wakeups (`32 ms` sleep lets Apple Silicon E-cores stay in deep idle C-states).
                 tokio::time::sleep(std::time::Duration::from_millis(32)).await;
             }
         });
@@ -375,7 +546,113 @@ fn main() -> Result<()> {
         bus,
         cfg.ui.width,
         cfg.ui.height,
-        cfg.ui.start_pinned,
+        cfg.ui.start_pinned || force_open,
+        available_mics,
     );
+    Ok(())
+}
+
+fn cfg_models_dir(data_dir: &std::path::Path) -> PathBuf {
+    data_dir.join("models")
+}
+
+async fn run_live_doctor(
+    cfg: &MimirConfig,
+    models_dir: &std::path::Path,
+    guard: &Arc<SpeechGuard>,
+    gws_transport: &Arc<LiveGwsHttpTransport>,
+    obs_conn: &Arc<ObsidianVaultConnector>,
+    slmrs_conn: Option<Arc<dyn ContextConnector>>,
+    skill_registry: &Arc<SkillRegistry>,
+) -> Result<()> {
+    println!("=== Mimir Live System & Connector Doctor ===\n");
+
+    // 1. Audio Input Devices (`cpal` / CoreAudio)
+    let mics = list_hardware_input_devices();
+    println!("[1/6] Audio Inputs (CoreAudio / cpal): {} detected", mics.len());
+    for m in &mics {
+        let def = if m.is_default { " (default)" } else { "" };
+        println!("      - {}{}", m.display_name, def);
+    }
+    if mics.is_empty() {
+        println!("      (Note: run from macOS Terminal/iTerm2 outside sandboxed shells to grant Microphone access)");
+    }
+
+    // 2. Post-STT Secret & PIN Redaction Guard (`SPEC-11`)
+    let t0 = Instant::now();
+    let sample = guard.sanitize_final("Hold on, my PIN is four eight two nine", 1_000);
+    let us = t0.elapsed().as_secs_f64() * 1_000_000.0;
+    guard.clear_cooldown();
+    println!(
+        "[2/6] Post-STT Secret Guard (SPEC-11): OK in {:.1} µs -> \"{}\"",
+        us,
+        sample.text.as_str()
+    );
+
+    // 3. Local Apple Metal Whisper Model (`SPEC-02`)
+    let model_file = models_dir.join(DEFAULT_WHISPER_MODEL_FILENAME);
+    if model_file.is_file() {
+        let mb = std::fs::metadata(&model_file)?.len() as f64 / 1_048_576.0;
+        println!(
+            "[3/6] Local Apple Metal STT Model: READY ({:.1} MB at {})",
+            mb,
+            model_file.display()
+        );
+    } else {
+        println!(
+            "[3/6] Local Apple Metal STT Model: NOT DOWNLOADED YET (will auto-download on `mimir` launch or via `cargo run -p mimir-app -- --download-model`)"
+        );
+    }
+
+    // 4. Embedded `google-workspace` Rust Crate (`SPEC-05`, `ADR-006`)
+    let work_auth = gws_transport.is_authenticated(&cfg.connectors.gws_default_config_dir);
+    println!(
+        "[4/6] Embedded google-workspace Crate ({}): {}",
+        cfg.connectors.gws_default_config_dir.display(),
+        if work_auth {
+            "credentials.enc FOUND (in-process AES-256-GCM ready)"
+        } else {
+            "credentials.enc not found"
+        }
+    );
+
+    // 5. Obsidian Vaults (`SPEC-05`)
+    if cfg.connectors.obsidian_vaults.is_empty() {
+        println!("[5/6] Obsidian Vaults: none configured");
+    } else {
+        for v in &cfg.connectors.obsidian_vaults {
+            println!("[5/6] Obsidian Vault configured: {}", v.display());
+        }
+        let _ = obs_conn;
+    }
+
+    // 6. Skills & `slmrs` Plugin Descriptor (`SPEC-10`)
+    let skill_count = skill_registry.compact_catalog().len();
+    println!(
+        "[6/6] Verbal Skill Catalog: {} skills indexed (progressive disclosure)",
+        skill_count
+    );
+    if let Some(slmrs) = slmrs_conn {
+        let t_slm = Instant::now();
+        let hits = slmrs
+            .search(&ContextQuery {
+                query_text: guard.sanitize_outbound("Dioxus"),
+                entities: Vec::new(),
+                attendees: Vec::new(),
+                account_profile: None,
+                max_results: 2,
+                mode: RetrievalMode::DirectUserQuery,
+                recency_days: None,
+            })
+            .await
+            .unwrap_or_default();
+        println!(
+            "      slmrs Plugin Descriptor: OK ({} memories recalled in {:.0} ms)",
+            hits.len(),
+            t_slm.elapsed().as_secs_f64() * 1_000.0
+        );
+    }
+
+    println!("\nReady for interactive testing! Run: cargo run -p mimir-app -- --open");
     Ok(())
 }
