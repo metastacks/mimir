@@ -1,16 +1,20 @@
 //! `mimir`: Background macOS Apple Silicon menu bar daemon & Popover HUD (`SPEC-00`–`SPEC-11`).
 //!
 //! Helpful CLI flags for testing & diagnostics:
-//! - `mimir --open`           : Launch menu bar daemon with top-right Popover HUD immediately open & pinned
-//! - `mimir --doctor`         : Run live diagnostics on mic inputs, Metal STT model, gws crate, Obsidian, slmrs, and guard
-//! - `mimir --download-model` : Download default local Apple Metal Whisper model (`ggml-base.en.bin`, ~142 MB)
-//! - `mimir --headless-check` : Fast non-GUI startup check
+//! - `mimir`                        : Launch menu bar daemon (HUD pinned when `ui.start_pinned`)
+//! - `mimir --open`                 : Launch with top-right Popover HUD immediately open & pinned
+//! - `mimir --background`           : Launch quietly in the menu bar with the HUD closed (login-item mode)
+//! - `mimir --install-login-item`   : Install the macOS LaunchAgent so Mimir starts at login (`--background`)
+//! - `mimir --uninstall-login-item` : Remove the Mimir macOS LaunchAgent login item
+//! - `mimir --doctor`               : Run live diagnostics on mic inputs, Metal STT model, gws crate, Obsidian, slmrs, and guard
+//! - `mimir --download-model`       : Download default local Apple Metal Whisper model (`ggml-base.en.bin`, ~142 MB)
+//! - `mimir --headless-check`       : Fast non-GUI startup check
 
 use anyhow::Result;
 use mimir_actions::PolicyGate;
 use mimir_audio::{
-    list_hardware_input_devices, start_lock_free_mic_stream, EnergySpectralVad,
-    SpeechSegmentPipeline, StreamingResampler,
+    list_hardware_input_devices, start_lock_free_mic_stream, DeviceSelector, EnergySpectralVad,
+    LiveMicCaptureHandle, SpeechSegmentPipeline, StreamingResampler,
 };
 use mimir_brain::{GeminiLlmProvider, LlmRouter, LocalHeuristicLlmProvider, SlidingWindowBrain};
 use mimir_connectors::{
@@ -25,8 +29,9 @@ use mimir_core::{
 };
 use mimir_guard::SpeechGuard;
 use mimir_platform::{
-    configure_macos_accessory_app, DesktopActionExecutor, GoogleMeetCompanionProbe,
-    MeetExtensionPayload,
+    configure_macos_accessory_app, install_macos_launch_agent, uninstall_macos_launch_agent,
+    DesktopActionExecutor, GoogleMeetCompanionProbe, MeetExtensionPayload, PowerLifecycleEvent,
+    SystemMonitorEvent, SystemPowerAndDeviceMonitor,
 };
 use mimir_skills::{SkillRegistry, SkillRunner};
 use mimir_stt::whisper_local::WhisperLocalSttEngine;
@@ -34,8 +39,9 @@ use mimir_stt::{
     ensure_default_whisper_model, DeterministicLocalSttEngine, SttCoordinator,
     DEFAULT_WHISPER_MODEL_FILENAME,
 };
-use ringbuf::traits::Consumer;
+use ringbuf::{traits::Consumer, HeapCons};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -44,6 +50,36 @@ fn now_unix_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+/// Cross-task signal from the `SystemPowerAndDeviceMonitor` 2-second tick loop to the
+/// audio capture worker: bumping `generation` requests a microphone re-reconcile, and
+/// `force_restart` marks a sleep/wake transition where the `cpal` stream must be rebuilt
+/// even though the input device list is unchanged (`SPEC-07`, `REQ-UI-07`).
+#[derive(Default)]
+struct AudioReattachSignal {
+    generation: AtomicU64,
+    force_restart: AtomicBool,
+}
+
+impl AudioReattachSignal {
+    /// Requests a microphone re-reconcile; `force_restart` also rebuilds the capture stream.
+    fn request(&self, force_restart: bool) {
+        if force_restart {
+            self.force_restart.store(true, Ordering::Release);
+        }
+        self.generation.fetch_add(1, Ordering::Release);
+    }
+
+    /// Current request generation (incremented by every `request`).
+    fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    /// Consumes the sticky force-restart flag set by a `SystemWoke` transition.
+    fn take_force_restart(&self) -> bool {
+        self.force_restart.swap(false, Ordering::AcqRel)
+    }
 }
 
 fn main() -> Result<()> {
@@ -59,11 +95,14 @@ fn main() -> Result<()> {
         println!(
             "Mimir — Ambient Apple Silicon Menu Bar Audio & Context Companion\n\n\
              Usage:\n  \
-               mimir                   Launch in macOS menu bar\n  \
-               mimir --open            Launch with top-right Popover HUD open & pinned\n  \
-               mimir --doctor          Run live diagnostics across mic, STT, gws, Obsidian, slmrs, and guard\n  \
-               mimir --download-model  Download local Apple Metal STT model (ggml-base.en.bin)\n  \
-               mimir --headless-check  Fast non-GUI smoke check"
+               mimir                        Launch in macOS menu bar\n  \
+               mimir --open                 Launch with top-right Popover HUD open & pinned\n  \
+               mimir --background           Launch quietly in the menu bar with HUD closed (login-item mode)\n  \
+               mimir --install-login-item   Install macOS LaunchAgent so Mimir starts at login\n  \
+               mimir --uninstall-login-item Remove the Mimir macOS LaunchAgent login item\n  \
+               mimir --doctor               Run live diagnostics across mic, STT, gws, Obsidian, slmrs, and guard\n  \
+               mimir --download-model       Download local Apple Metal STT model (ggml-base.en.bin)\n  \
+               mimir --headless-check       Fast non-GUI smoke check"
         );
         return Ok(());
     }
@@ -72,6 +111,9 @@ fn main() -> Result<()> {
     let run_doctor = args.iter().any(|a| a == "--doctor");
     let download_only = args.iter().any(|a| a == "--download-model");
     let force_open = args.iter().any(|a| a == "--open");
+    let background_mode = args.iter().any(|a| a == "--background");
+    let install_login_item = args.iter().any(|a| a == "--install-login-item");
+    let uninstall_login_item = args.iter().any(|a| a == "--uninstall-login-item");
 
     let data_dir = MimirConfig::default_data_dir();
     let models_dir = cfg_models_dir(&data_dir);
@@ -89,6 +131,26 @@ fn main() -> Result<()> {
             ensure_default_whisper_model(&models_dir).await
         })?;
         println!("Model ready at: {}", model_path.display());
+        return Ok(());
+    }
+
+    // macOS LaunchAgent login-item management (`SPEC-07`, `REQ-UI-08`): plain `std::fs`
+    // plist writes with zero `launchctl` / shell spawns. `launchd` picks the plist up at
+    // login (RunAtLoad) and starts Mimir with `--background` so the HUD stays closed.
+    if install_login_item || uninstall_login_item {
+        if install_login_item {
+            let exe = std::env::current_exe()?;
+            let plist = install_macos_launch_agent(&exe)?;
+            println!("Installed Mimir login item (LaunchAgent): {}", plist.display());
+            println!("Mimir will start quietly in the menu bar at login (RunAtLoad, KeepAlive off).");
+        }
+        if uninstall_login_item {
+            if uninstall_macos_launch_agent()? {
+                println!("Removed Mimir login item (LaunchAgent).");
+            } else {
+                println!("No Mimir login item (LaunchAgent) was installed.");
+            }
+        }
         return Ok(());
     }
 
@@ -475,17 +537,52 @@ fn main() -> Result<()> {
                 }
             });
 
-            // Periodic quiet-batch, context refresh, and idle Metal STT unload loop
+            // Cross-task microphone re-attach signal (power/device monitor -> audio worker).
+            let audio_reattach = Arc::new(AudioReattachSignal::default());
+
+            // Periodic quiet-batch, context refresh, idle Metal STT unload, and system
+            // sleep/wake + input hot-plug recovery loop (`SPEC-07`, `REQ-UI-07`).
             let brain_tick = brain.clone();
             let ctx_tick = context_engine.clone();
             let skills_tick = skill_registry.clone();
             let stt_tick = stt.clone();
+            let reattach_tick = audio_reattach.clone();
             let idle_unload_ms = i64::from(bg_cfg.stt.unload_after_idle_mins.unwrap_or(2)) * 60_000;
             tokio::spawn(async move {
+                let mut power_monitor = SystemPowerAndDeviceMonitor::new();
                 let mut interval = tokio::time::interval(std::time::Duration::from_secs(2));
                 loop {
                     interval.tick().await;
                     let now = now_unix_ms();
+
+                    // Detect macOS sleep/wake (wall clock ran > 4 s ahead of the frozen
+                    // monotonic clock across this tick) and USB mic hot-plug topology
+                    // changes, then ask the audio worker to re-attach the desired
+                    // microphone so capture resumes without user interaction
+                    // (`AudioEvent::DeviceAttached` / `AudioEvent::DeviceFallback`).
+                    let input_uids: Vec<String> = list_hardware_input_devices()
+                        .into_iter()
+                        .map(|d| d.uid)
+                        .collect();
+                    for monitor_evt in power_monitor.tick(&input_uids) {
+                        match monitor_evt {
+                            SystemMonitorEvent::PowerLifecycle(PowerLifecycleEvent::SystemWoke) => {
+                                tracing::info!(
+                                    "System sleep/wake detected: re-attaching microphone"
+                                );
+                                reattach_tick.request(true);
+                            }
+                            SystemMonitorEvent::DeviceTopology(change) => {
+                                tracing::info!(
+                                    "Input device topology changed (added {:?}, removed {:?}): re-reconciling microphone",
+                                    change.added_uids,
+                                    change.removed_uids
+                                );
+                                reattach_tick.request(false);
+                            }
+                        }
+                    }
+
                     let ctx_snap = ctx_tick.refresh(now).await.unwrap_or_default();
                     let catalog = skills_tick.compact_catalog();
                     let _ = brain_tick.on_quiet_tick(&ctx_snap, &catalog, now).await;
@@ -495,7 +592,8 @@ fn main() -> Result<()> {
                 }
             });
 
-            // Audio capture & VAD segmenter worker with live microphone switching
+            // Audio capture & VAD segmenter worker with live microphone switching plus
+            // macOS sleep/wake and USB mic hot-plug recovery (`SPEC-07`, `REQ-UI-07`).
             let mut pipeline = SpeechSegmentPipeline::new(
                 bg_cfg.audio.clone(),
                 Some(data_dir.join("audio")),
@@ -504,11 +602,27 @@ fn main() -> Result<()> {
                 bg_bus.clone(),
             );
             let mut ctrl_rx = bg_bus.subscribe();
-            let mut desired_mic_uid = bg_cfg.audio.pinned_device_uid.clone();
-            let mut active_stream = start_lock_free_mic_stream(desired_mic_uid.as_deref(), 64_000).ok();
+            let reattach_signal = audio_reattach.clone();
+            let mut observed_reattach_gen = reattach_signal.generation();
+            let mut device_selector = DeviceSelector::new(
+                bg_cfg.audio.pinned_device_uid.clone(),
+                bg_cfg.audio.fallback_device_uids.clone(),
+            );
+            let mut active_device_uid: Option<String> = None;
+            let mut active_stream: Option<(LiveMicCaptureHandle, HeapCons<f32>)> = None;
             let mut resampler: Option<StreamingResampler> = None;
             let mut scratch = vec![0.0f32; 8192];
             let mut pcm_16k_buf = Vec::with_capacity(4096);
+
+            // Initial attach: resolve pinned -> configured fallbacks -> system default and
+            // publish `AudioEvent::DeviceAttached` so the HUD shows the real active mic.
+            reconcile_microphone(
+                &mut device_selector,
+                true,
+                &mut active_device_uid,
+                &mut active_stream,
+                &bg_bus,
+            );
 
             loop {
                 while let Ok(ev) = ctrl_rx.try_recv() {
@@ -517,13 +631,39 @@ fn main() -> Result<()> {
                             let _ = pipeline.scrub_utterance_audio(&utterance_id);
                         }
                         MimirEvent::Ui(UiCommand::SelectMicrophone { device_uid }) => {
-                            desired_mic_uid = Some(device_uid.clone());
-                            active_stream =
-                                start_lock_free_mic_stream(desired_mic_uid.as_deref(), 64_000).ok();
+                            device_selector.pinned_uid = Some(device_uid);
+                            reconcile_microphone(
+                                &mut device_selector,
+                                true,
+                                &mut active_device_uid,
+                                &mut active_stream,
+                                &bg_bus,
+                            );
                             resampler = None;
                         }
                         _ => {}
                     }
+                }
+
+                // Sleep/wake or input hot-plug signal from the periodic monitor loop:
+                // cleanly re-attach the desired microphone. A system wake forces a full
+                // stream rebuild even when the device list is unchanged, because
+                // CoreAudio streams can come back silent after a sleep transition.
+                let reattach_gen = reattach_signal.generation();
+                if reattach_gen != observed_reattach_gen {
+                    observed_reattach_gen = reattach_gen;
+                    let force_restart = reattach_signal.take_force_restart();
+                    tracing::info!(
+                        "Re-attaching microphone after wake/hot-plug (force_restart={force_restart})"
+                    );
+                    reconcile_microphone(
+                        &mut device_selector,
+                        force_restart,
+                        &mut active_device_uid,
+                        &mut active_stream,
+                        &bg_bus,
+                    );
+                    resampler = None;
                 }
 
                 if bg_bus.is_privacy_paused() {
@@ -537,8 +677,15 @@ fn main() -> Result<()> {
                     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
                     continue;
                 } else if active_stream.is_none() {
-                    active_stream =
-                        start_lock_free_mic_stream(desired_mic_uid.as_deref(), 64_000).ok();
+                    // Resume after privacy pause, or retry while no input device is
+                    // attached (e.g. USB mic not yet replugged).
+                    reconcile_microphone(
+                        &mut device_selector,
+                        true,
+                        &mut active_device_uid,
+                        &mut active_stream,
+                        &bg_bus,
+                    );
                     resampler = None;
                 }
 
@@ -601,13 +748,10 @@ fn main() -> Result<()> {
         });
     });
 
-    mimir_ui::launch_menubar_hud(
-        bus,
-        cfg.ui.width,
-        cfg.ui.height,
-        cfg.ui.start_pinned || force_open,
-        available_mics,
-    );
+    // `--background` (login-item mode) overrides `start_pinned` so LaunchAgent startup
+    // stays quietly in the menu bar without popping the HUD (`SPEC-07`, `REQ-UI-08`).
+    let start_pinned = (cfg.ui.start_pinned || force_open) && !background_mode;
+    mimir_ui::launch_menubar_hud(bus, cfg.ui.width, cfg.ui.height, start_pinned, available_mics);
     Ok(())
 }
 
@@ -627,6 +771,65 @@ fn resolve_bundled_dir(name: &str) -> PathBuf {
         }
     }
     PathBuf::from(name)
+}
+
+/// Re-resolves the desired microphone via `DeviceSelector` (pinned mic -> configured
+/// fallbacks -> system default), (re)attaches the lock-free capture stream, and publishes
+/// `AudioEvent::DeviceAttached` / `AudioEvent::DeviceFallback` / `AudioEvent::DeviceUnavailable`
+/// so the HUD status strip and menu bar icon always reflect the active input
+/// (`SPEC-01` `REQ-AUD-01`, `SPEC-07` `REQ-UI-07`).
+///
+/// `force_restart` rebuilds the `cpal` stream even when the selected device is unchanged —
+/// required after macOS sleep/wake, where CoreAudio streams can come back silent. While a
+/// privacy pause is active the stream lifecycle is owned by the pause/resume path, so only
+/// the resolved device is recorded for the upcoming resume.
+fn reconcile_microphone(
+    device_selector: &mut DeviceSelector,
+    force_restart: bool,
+    active_device_uid: &mut Option<String>,
+    active_stream: &mut Option<(LiveMicCaptureHandle, HeapCons<f32>)>,
+    bus: &EventBus,
+) {
+    let devices = list_hardware_input_devices();
+    match device_selector.reconcile(&devices) {
+        Some((dev, evt)) => {
+            if let Some(evt) = evt {
+                bus.publish(MimirEvent::Audio(evt));
+            }
+            let needs_stream = force_restart
+                || active_stream.is_none()
+                || active_device_uid.as_deref() != Some(dev.uid.as_str());
+            if !needs_stream {
+                return;
+            }
+            *active_device_uid = Some(dev.uid.clone());
+            if bus.is_privacy_paused() {
+                *active_stream = None;
+                return;
+            }
+            // Drop the previous stream first so CoreAudio fully releases the old device.
+            *active_stream = None;
+            match start_lock_free_mic_stream(Some(dev.uid.as_str()), 64_000) {
+                Ok(stream) => *active_stream = Some(stream),
+                Err(e) => {
+                    *active_device_uid = None;
+                    tracing::warn!("Failed attaching microphone {}: {e}", dev.display_name);
+                }
+            }
+        }
+        None => {
+            // Every input device vanished (e.g. USB hub unplugged): surface it once.
+            let last_uid = active_device_uid.take();
+            if last_uid.is_some() || active_stream.is_some() {
+                bus.publish(MimirEvent::Audio(AudioEvent::DeviceUnavailable {
+                    missing_uid: last_uid
+                        .or_else(|| device_selector.pinned_uid.clone())
+                        .unwrap_or_else(|| "system-default-input".to_string()),
+                }));
+            }
+            *active_stream = None;
+        }
+    }
 }
 
 async fn run_live_doctor(

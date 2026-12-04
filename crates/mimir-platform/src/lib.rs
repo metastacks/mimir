@@ -1,6 +1,21 @@
 //! `mimir-platform`: Thin OS adapters for macOS (`LSUIElement` Accessory activation
-//! policy, browser/file opener, and zero-polling `127.0.0.1` Google Meet Companion
-//! Extension receiver), with portable stubs for Linux & Android (`SPEC-00`, `SPEC-03`, `SPEC-07`).
+//! policy, browser/file opener, zero-polling `127.0.0.1` Google Meet Companion
+//! Extension receiver, system sleep/wake + input-device hot-plug monitoring, and
+//! LaunchAgent login-item management), with portable implementations and stubs for
+//! Linux & Android (`SPEC-00`, `SPEC-03`, `SPEC-07`).
+
+mod login_item;
+mod system_monitor;
+
+pub use login_item::{
+    install_macos_launch_agent, install_macos_launch_agent_in_home, launch_agent_plist_path,
+    render_macos_launch_agent_plist, uninstall_macos_launch_agent,
+    uninstall_macos_launch_agent_in_home, LAUNCH_AGENT_LABEL, LAUNCH_AGENT_PLIST_FILENAME,
+};
+pub use system_monitor::{
+    DeviceTopologyChange, PowerLifecycleEvent, SystemMonitorEvent, SystemPowerAndDeviceMonitor,
+    SLEEP_WAKE_GAP_THRESHOLD_MS,
+};
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;

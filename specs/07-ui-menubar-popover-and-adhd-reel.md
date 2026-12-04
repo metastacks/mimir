@@ -10,6 +10,7 @@ depends_on:
 crates:
   - mimir-ui
   - mimir-app
+  - mimir-platform
 acceptance_criteria:
   - AC-023
   - AC-024
@@ -36,6 +37,8 @@ Design a **calm, ultra-scannable, low-power user interface** centered around a s
 - `REQ-UI-04`: When the Popover HUD is closed/hidden, UI rendering MUST consume **0% GPU and ~0% CPU** (no hidden animation frames or continuous re-renders; core events queue or update lightweight state snapshots only).
 - `REQ-UI-05`: `AskUser` pop-up questions (`SPEC-06`) MUST display cleanly whether the popover is open (inline elevated prompt card) or closed (non-focus-stealing top-right floating toast card beneath the menu bar icon).
 - `REQ-UI-06`: UI components MUST be authored cleanly in **Dioxus 0.7+** (per `ADR-001`) over `mimir-core`'s typed `UiSnapshot` / `UiEvent` stream so the exact same component hierarchy scales from macOS desktop → Linux tray popover → Android mobile bottom-sheet UI.
+- `REQ-UI-07`: Mimir MUST survive macOS sleep/wake cycles and USB microphone hot-plug (e.g. `OBSBOT` unplug/replug): `mimir-platform`'s `SystemPowerAndDeviceMonitor` runs on the existing 2-second coordinator tick, detects sleep/wake via a monotonic-vs-wall-clock gap `> 4_000 ms` (`PowerLifecycleEvent::SystemWoke`) and input device list diffs (`DeviceTopologyChange`), and the audio worker MUST then cleanly re-attach the desired microphone via `DeviceSelector` (pinned → configured fallbacks → system default), publishing `AudioEvent::DeviceAttached` / `AudioEvent::DeviceFallback` / `AudioEvent::DeviceUnavailable` so the HUD and menu bar reflect the recovered input.
+- `REQ-UI-08`: Mimir MUST support macOS login-item startup via LaunchAgent: `mimir --install-login-item` writes `~/Library/LaunchAgents/io.mimir.app.plist` (`ProgramArguments = [<mimir binary>, --background]`, `RunAtLoad = true`, `KeepAlive = false`) using plain `std::fs` file I/O with zero shell / `launchctl` spawns, `mimir --uninstall-login-item` removes it, and `mimir --background` launches with the Popover HUD closed (overriding `ui.start_pinned`) so login startup stays quietly in the menu bar.
 
 ---
 
@@ -157,11 +160,32 @@ To keep the UI buttery-smooth AND energy-efficient:
    - When `open == false`: `mimir-audio` suppresses `AudioEvent::Telemetry` completely; `mimir-ui` pauses all animations and frame ticks; only tray-icon state transitions and `AskUser` toasts wake the UI thread.
 2. **Coalesced UI Frame Updates**: When `open == true`, rapid `TranscriptEvent::Partial` and `AudioEvent::Telemetry` events are coalesced into a bounded channel at **max 15–20 updates/sec** (50–66 ms batches), eliminating redundant VDOM diffs.
 3. **Screen-Share Safe Toggle**: One-click eye icon in the header instantly blurs/hides email and note body excerpts while keeping the live transcript and ADHD Reel titles clean during screen sharing.
-4. **Live Microphone Selector & Interactive Test Bench (`🧪`)**: Zone 1 provides an inline `<select>` microphone switcher when multiple inputs are attached, plus a collapsible `🧪` Test Bench bar (`Sim: Meet Muted`, `Sim: Meet Live`, `Sim: End Call`, `Sim: PIN Guard`, `Sim: Show-Me Search`) and `mimir --open` / `mimir --doctor` CLI flags for rapid interactive testing without waiting for a scheduled call.
+4. **Live Microphone Selector & Interactive Test Bench (`🧪`)**: Zone 1 provides an inline `<select>` microphone switcher when multiple inputs are attached, plus a collapsible `🧪` Test Bench bar (`Sim: Meet Muted`, `Sim: Meet Live`, `Sim: End Call`, `Sim: PIN Guard`, `Sim: Show-Me Search`) and `mimir --open` / `mimir --doctor` / `mimir --background` CLI flags for rapid interactive testing without waiting for a scheduled call (login-item flags in §9).
 
 ---
 
-## 9. Cross-Platform Adaptation (Linux & Android)
+## 9. Sleep/Wake Recovery, Mic Hot-Plug & Login Item
+
+Mimir runs continuously for weeks on a laptop that sleeps, wakes, docks, and re-plugs USB microphones (e.g. an `OBSBOT` Meet camera). Two `mimir-platform` mechanisms keep the menu bar daemon healthy across those transitions with zero user interaction (`REQ-UI-07`):
+
+1. **`SystemPowerAndDeviceMonitor`** runs inside the existing 2-second coordinator tick and performs two cheap checks per tick:
+   - **Sleep/wake detection**: compares elapsed *wall-clock* time against elapsed *monotonic* time since the previous tick. Monotonic clocks (`mach_absolute_time` on macOS, `CLOCK_MONOTONIC` on Linux) freeze while the system is asleep, so a gap of `> 4_000 ms` between the two deltas means the system slept and woke → `PowerLifecycleEvent::SystemWoke`. Scheduler jitter and small NTP corrections stay far below the threshold.
+   - **Input topology tracking**: diffs the hardware input device UID list (`mimir-audio` / `cpal` enumeration) between ticks → `DeviceTopologyChange { added_uids, removed_uids }`.
+2. **Audio re-attachment**: either event bumps a lock-free signal to the audio worker, which re-runs the `DeviceSelector` policy (pinned mic → configured fallbacks → system default), rebuilds the `cpal` capture stream, and publishes `AudioEvent::DeviceAttached` / `AudioEvent::DeviceFallback` / `AudioEvent::DeviceUnavailable` so the HUD status strip and menu bar icon reflect the recovered input. A system wake forces a full stream rebuild even when the device list is unchanged, because CoreAudio streams can come back silent after a sleep transition. The logic is fully covered by portable unit tests that run identically on Linux and macOS.
+
+### Login Item (macOS LaunchAgent, `REQ-UI-08`)
+
+| CLI Flag | Effect |
+|---|---|
+| `mimir --install-login-item` | Writes `~/Library/LaunchAgents/io.mimir.app.plist` via plain `std::fs` (zero `launchctl` / shell spawns): `Label = io.mimir.app`, `ProgramArguments = [<mimir binary>, --background]`, `RunAtLoad = true`, `KeepAlive = false`. `launchd` scans the per-user `LaunchAgents` directory at login and starts Mimir automatically. |
+| `mimir --uninstall-login-item` | Removes the plist; reports whether one was installed. |
+| `mimir --background` | Starts with the Popover HUD closed (overrides `ui.start_pinned = true`) so LaunchAgent login startup stays quietly in the menu bar without popping the HUD. |
+
+`KeepAlive = false` is deliberate: quitting Mimir from the tray menu actually stops it, and only a macOS login (or an explicit `mimir` launch) starts it again — Mimir never fights the user for survival.
+
+---
+
+## 10. Cross-Platform Adaptation (Linux & Android)
 
 | Platform | Tray / Launch Surface | HUD Layout (Same Dioxus Components) |
 |---|---|---|
@@ -171,7 +195,7 @@ To keep the UI buttery-smooth AND energy-efficient:
 
 ---
 
-## 10. Non-Goals (MVP)
+## 11. Non-Goals (MVP)
 
 - Full-screen multi-pane knowledge-base editor or calendar manager (Mimir is a lightweight ambient HUD that *links into* Obsidian, Browser, and Granola rather than replacing them).
 - Custom 3D visualizations or heavy always-running 60+ fps animations.
