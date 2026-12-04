@@ -362,6 +362,17 @@ pub fn build_menubar_rgba_icon(state: MenuBarState) -> Icon {
     Icon::from_rgba(rgba, size as u32, size as u32).expect("valid 32x32 RGBA tray icon")
 }
 
+/// Immediately hides the HUD, asks the background coordinator to drop Metal STT cleanly,
+/// and enforces a 300 ms failsafe exit so Quit Mimir ALWAYS succeeds even if a worker is busy.
+fn trigger_clean_quit(win: &dioxus::desktop::DesktopContext, bus: &EventBus) {
+    win.window.set_visible(false);
+    bus.publish(MimirEvent::Ui(UiCommand::QuitApp));
+    std::thread::spawn(|| {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        std::process::exit(0);
+    });
+}
+
 /// Launches the Dioxus 0.7 macOS Menu Bar + Top-Right Popover HUD (`SPEC-07`).
 pub fn launch_menubar_hud(
     bus: EventBus,
@@ -427,7 +438,9 @@ fn MimirHudApp() -> Element {
                 &PredefinedMenuItem::separator(),
                 &quit_item,
             ]);
-            init_tray_icon(menu, Some(build_menubar_rgba_icon(initial_state)));
+            let tray = init_tray_icon(menu, Some(build_menubar_rgba_icon(initial_state)));
+            // Keep Left-Click dedicated to toggling the Popover HUD and Right-Click for the native menu.
+            tray.set_show_menu_on_left_click(false);
         }
     });
 
@@ -500,8 +513,7 @@ fn MimirHudApp() -> Element {
                 }));
             }
             "quit_mimir" => {
-                win.window.set_visible(false);
-                bus.publish(MimirEvent::Ui(UiCommand::QuitApp));
+                trigger_clean_quit(&win, &bus);
             }
             _ => {}
         }
@@ -600,14 +612,32 @@ fn MimirHudApp() -> Element {
     let bus_safe = bus.clone();
     let bus_mini = bus.clone();
     let win_mini = win.clone();
+    let bus_hide = bus.clone();
+    let win_hide = win.clone();
+    let bus_quit = bus.clone();
+    let win_quit = win.clone();
+    let bus_quit_key = bus.clone();
+    let win_quit_key = win.clone();
+    let win_focus = win.clone();
+    let win_drag = win.clone();
     let bus_send = bus.clone();
 
     rsx! {
         div {
+            tabindex: "0",
+            onmousedown: move |_| {
+                win_focus.window.set_focus();
+            },
+            onkeydown: move |evt| {
+                let is_q = matches!(evt.key(), Key::Character(ref s) if s.eq_ignore_ascii_case("q"));
+                if is_q && evt.modifiers().meta() {
+                    trigger_clean_quit(&win_quit_key, &bus_quit_key);
+                }
+            },
             style: "font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif; \
                     background: rgba(15, 23, 42, 0.95); color: #f1f5f9; border: 1px solid rgba(148, 163, 184, 0.22); \
                     border-radius: 14px; display: flex; flex-direction: column; height: 100vh; width: 100vw; \
-                    overflow: hidden; box-sizing: border-box; user-select: text;",
+                    overflow: hidden; box-sizing: border-box; user-select: text; outline: none;",
 
             // ── ZONE 1: Pinned Top Status & Audio Strip (`SPEC-07` §5) ──
             div {
@@ -616,7 +646,11 @@ fn MimirHudApp() -> Element {
                 div {
                     style: "display: flex; align-items: center; justify-content: space-between; gap: 6px;",
                     div {
-                        style: "display: flex; align-items: center; gap: 6px; font-weight: 600; font-size: 13px;",
+                        title: "Drag to move Mimir HUD",
+                        onmousedown: move |_| {
+                            let _ = win_drag.window.drag_window();
+                        },
+                        style: "display: flex; align-items: center; gap: 6px; font-weight: 600; font-size: 13px; cursor: grab; user-select: none;",
                         span { style: "color: {meet_badge.1};", "●" }
                         span { "Mimir" }
                         span {
@@ -633,8 +667,9 @@ fn MimirHudApp() -> Element {
                         }
                     }
                     div {
-                        style: "display: flex; gap: 4px;",
+                        style: "display: flex; gap: 4px; align-items: center;",
                         button {
+                            title: "Toggle Test Bench",
                             style: if *show_test_bar.read() {
                                 "background: rgba(167, 139, 250, 0.25); color: #c4b5fd; border: none; border-radius: 6px; padding: 3px 6px; font-size: 11px; cursor: pointer;"
                             } else {
@@ -647,6 +682,7 @@ fn MimirHudApp() -> Element {
                             "🧪"
                         }
                         button {
+                            title: "Toggle Screen-Share Safe Mode",
                             style: "background: rgba(255,255,255,0.08); color: #e2e8f0; border: none; \
                                     border-radius: 6px; padding: 3px 7px; font-size: 11px; cursor: pointer;",
                             onclick: move |_| {
@@ -657,6 +693,7 @@ fn MimirHudApp() -> Element {
                             if snap.screen_share_safe { "🙈 Safe" } else { "👁" }
                         }
                         button {
+                            title: "Toggle Mini ADHD Reel Mode",
                             style: "background: rgba(255,255,255,0.08); color: #e2e8f0; border: none; \
                                     border-radius: 6px; padding: 3px 7px; font-size: 11px; cursor: pointer;",
                             onclick: move |_| {
@@ -666,9 +703,10 @@ fn MimirHudApp() -> Element {
                                 win_mini.window.set_inner_size(LogicalSize::new(f64::from(full_width), h));
                                 bus_mini.publish(MimirEvent::Ui(UiCommand::SetVisibility { open: true, mini_mode: next }));
                             },
-                            if snap.mini_mode { "▾ Expand" } else { "▴ Mini" }
+                            if snap.mini_mode { "▾" } else { "▴" }
                         }
                         button {
+                            title: "Pin HUD open",
                             style: if snap.pinned {
                                 "background: rgba(56, 189, 248, 0.25); color: #38bdf8; border: none; border-radius: 6px; padding: 3px 7px; font-size: 11px; cursor: pointer;"
                             } else {
@@ -682,6 +720,7 @@ fn MimirHudApp() -> Element {
                             "📌"
                         }
                         button {
+                            title: "Pause / Resume Microphone",
                             style: if snap.privacy_paused {
                                 "background: rgba(239, 68, 68, 0.25); color: #fca5a5; border: none; border-radius: 6px; padding: 3px 7px; font-size: 11px; cursor: pointer;"
                             } else {
@@ -692,7 +731,31 @@ fn MimirHudApp() -> Element {
                                 hud.write().privacy_paused = next;
                                 bus_pause.publish(MimirEvent::Ui(UiCommand::SetPrivacyPause { paused: next }));
                             },
-                            if snap.privacy_paused { "▶ Resume" } else { "⏸" }
+                            if snap.privacy_paused { "▶" } else { "⏸" }
+                        }
+                        button {
+                            title: "Hide HUD to Menu Bar",
+                            style: "background: rgba(255,255,255,0.08); color: #cbd5e1; border: none; \
+                                    border-radius: 6px; padding: 3px 7px; font-size: 11px; font-weight: 700; cursor: pointer;",
+                            onclick: move |_| {
+                                let is_mini = hud.read().mini_mode;
+                                hud.write().visible = false;
+                                win_hide.window.set_visible(false);
+                                bus_hide.publish(MimirEvent::Ui(UiCommand::SetVisibility {
+                                    open: false,
+                                    mini_mode: is_mini,
+                                }));
+                            },
+                            "−"
+                        }
+                        button {
+                            title: "Quit Mimir (⌘Q)",
+                            style: "background: rgba(239, 68, 68, 0.22); color: #fca5a5; border: 1px solid rgba(239, 68, 68, 0.35); \
+                                    border-radius: 6px; padding: 2px 7px; font-size: 11px; font-weight: 700; cursor: pointer;",
+                            onclick: move |_| {
+                                trigger_clean_quit(&win_quit, &bus_quit);
+                            },
+                            "✕"
                         }
                     }
                 }

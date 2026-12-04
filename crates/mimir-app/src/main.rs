@@ -328,7 +328,17 @@ fn main() -> Result<()> {
             let stt_sim = stt.clone();
             let bus_sim = bg_bus.clone();
             tokio::spawn(async move {
-                while let Ok(ev) = rx.recv().await {
+                loop {
+                    let ev = match rx.recv().await {
+                        Ok(ev) => ev,
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                            tracing::warn!(
+                                "Coordinator event subscriber lagged by {skipped} events; continuing"
+                            );
+                            continue;
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    };
                     let now = now_unix_ms();
                     match ev {
                         MimirEvent::Audio(AudioEvent::AudioFrameChunk {
