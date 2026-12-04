@@ -29,7 +29,7 @@ jobs:
 
   macos-arm64-bundle:
     name: macOS Apple Silicon Metal + HUD Bundle
-    runs-on: macos-14
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
