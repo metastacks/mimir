@@ -1,6 +1,7 @@
 //! `mimir-brain`: Dual-horizon Sliding Window, event-driven coalescing batcher,
 //! provider-agnostic tiered LLM router (Gemini / Ollama / local heuristic fallback),
-//! and anti-flicker **ADHD Context Reel** synthesizer (`SPEC-04`, `ADR-004`, `AC-012`–`AC-015`).
+//! rolling cold-horizon episode compaction into SQLite, and anti-flicker
+//! **ADHD Context Reel** synthesizer (`SPEC-04`, `ADR-004`, `AC-012`–`AC-015`).
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
@@ -8,7 +9,8 @@ use mimir_core::config::BrainConfig;
 use mimir_core::{
     AddressingClass, AdhdContextReel, BrainEvent, ContextConnector, ContextItem, ContextMode,
     ContextQuery, EventBus, EventId, GuardedText, InteractionId, LlmProvider, LlmRequest,
-    LlmResponse, LlmTier, MimirEvent, RetrievalMode, SituationalContext, SkillSummary, UtteranceId,
+    LlmResponse, LlmTier, MimirEvent, MimirStore, RetrievalMode, SituationalContext, SkillSummary,
+    UtteranceId,
 };
 use mimir_guard::SpeechGuard;
 use mimir_skills::SkillRunner;
@@ -41,16 +43,30 @@ pub struct LlmRouter {
     fallback: Arc<dyn LlmProvider>,
     pub fast_calls: AtomicU64,
     pub deep_calls: AtomicU64,
+    pub fallback_calls: AtomicU64,
 }
 
 impl LlmRouter {
     pub fn new(fast: Arc<dyn LlmProvider>, deep: Arc<dyn LlmProvider>) -> Self {
+        Self::with_fallback(fast, deep, Arc::new(LocalHeuristicLlmProvider))
+    }
+
+    /// Full constructor with an explicit fallback provider so offline or failed
+    /// cloud / local Ollama calls degrade gracefully instead of erroring
+    /// (`SPEC-04` §5, `REQ-BRN-07`). `new` defaults the fallback to the
+    /// deterministic `LocalHeuristicLlmProvider`.
+    pub fn with_fallback(
+        fast: Arc<dyn LlmProvider>,
+        deep: Arc<dyn LlmProvider>,
+        fallback: Arc<dyn LlmProvider>,
+    ) -> Self {
         Self {
             fast,
             deep,
-            fallback: Arc::new(LocalHeuristicLlmProvider),
+            fallback,
             fast_calls: AtomicU64::new(0),
             deep_calls: AtomicU64::new(0),
+            fallback_calls: AtomicU64::new(0),
         }
     }
 
@@ -75,6 +91,7 @@ impl LlmRouter {
                 return Ok(resp);
             }
         }
+        self.fallback_calls.fetch_add(1, Ordering::Relaxed);
         self.fallback.complete(req).await
     }
 }
@@ -82,18 +99,41 @@ impl LlmRouter {
 /// Cloud Gemini API provider reading `GEMINI_API_KEY` from OS Keychain or env (`AC-019`).
 pub struct GeminiLlmProvider {
     model: String,
+    endpoint: String,
+    api_key: Option<String>,
     client: reqwest::Client,
 }
 
 impl GeminiLlmProvider {
     pub fn new(model: impl Into<String>) -> Self {
+        Self::with_endpoint(model, "https://generativelanguage.googleapis.com", None)
+    }
+
+    /// Endpoint-overriding constructor (deterministic local mock-server tests and
+    /// self-hosted gateways). `api_key` short-circuits env/keychain resolution.
+    pub fn with_endpoint(
+        model: impl Into<String>,
+        endpoint: impl Into<String>,
+        api_key: Option<String>,
+    ) -> Self {
         Self {
             model: model.into(),
+            endpoint: endpoint.into().trim_end_matches('/').to_string(),
+            api_key,
             client: reqwest::Client::new(),
         }
     }
 
-    fn resolve_api_key() -> Option<String> {
+    fn resolve_api_key(&self) -> Option<String> {
+        if let Some(k) = &self.api_key {
+            if !k.trim().is_empty() {
+                return Some(k.clone());
+            }
+        }
+        Self::env_or_keyring_api_key()
+    }
+
+    fn env_or_keyring_api_key() -> Option<String> {
         if let Ok(k) = std::env::var("GEMINI_API_KEY") {
             if !k.trim().is_empty() {
                 return Some(k);
@@ -114,14 +154,16 @@ impl LlmProvider for GeminiLlmProvider {
     }
 
     fn is_available(&self) -> bool {
-        Self::resolve_api_key().is_some()
+        self.resolve_api_key().is_some()
     }
 
     async fn complete(&self, req: &LlmRequest) -> Result<LlmResponse> {
-        let key = Self::resolve_api_key().context("GEMINI_API_KEY not configured")?;
+        let key = self
+            .resolve_api_key()
+            .context("GEMINI_API_KEY not configured")?;
         let url = format!(
-            "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent",
-            self.model
+            "{}/v1beta/models/{}:generateContent",
+            self.endpoint, self.model
         );
         let mut generation_config = serde_json::json!({
             "maxOutputTokens": req.max_output_tokens,
@@ -165,6 +207,80 @@ impl LlmProvider for GeminiLlmProvider {
             output_tokens: val["usageMetadata"]["candidatesTokenCount"]
                 .as_u64()
                 .unwrap_or(0) as u32,
+        })
+    }
+}
+
+/// Local offline Ollama chat provider (`SPEC-04` §5 Tier-1, `ADR-004`).
+///
+/// Calls `POST {endpoint}/api/chat` with `"stream": false` and enables Ollama's
+/// native structured output mode (`"format": "json"`) whenever `expect_json` is
+/// set so ambient JSON contracts parse deterministically (`REQ-BRN-07`).
+pub struct OllamaLlmProvider {
+    endpoint: String,
+    model: String,
+    client: reqwest::Client,
+}
+
+impl OllamaLlmProvider {
+    pub fn new(endpoint: impl Into<String>, model: impl Into<String>) -> Self {
+        Self {
+            endpoint: endpoint.into().trim_end_matches('/').to_string(),
+            model: model.into(),
+            client: reqwest::Client::new(),
+        }
+    }
+}
+
+#[async_trait]
+impl LlmProvider for OllamaLlmProvider {
+    fn id(&self) -> &str {
+        "ollama"
+    }
+
+    /// Local providers are always attempted; connectivity failures degrade
+    /// gracefully through `LlmRouter`'s heuristic fallback instead.
+    fn is_available(&self) -> bool {
+        true
+    }
+
+    async fn complete(&self, req: &LlmRequest) -> Result<LlmResponse> {
+        let url = format!("{}/api/chat", self.endpoint);
+        let mut body = serde_json::json!({
+            "model": self.model,
+            "stream": false,
+            "messages": [
+                { "role": "system", "content": req.system_prompt },
+                { "role": "user", "content": req.user_prompt.as_str() },
+            ],
+            "options": {
+                "num_predict": req.max_output_tokens,
+                "temperature": 0.2,
+            },
+        });
+        if req.expect_json {
+            body["format"] = serde_json::json!("json");
+        }
+
+        let resp = self
+            .client
+            .post(&url)
+            .json(&body)
+            .send()
+            .await?
+            .error_for_status()
+            .with_context(|| format!("Ollama chat request to {url} failed"))?;
+        let val: serde_json::Value = resp.json().await?;
+        let content = val["message"]["content"]
+            .as_str()
+            .context("Ollama response missing message.content")?
+            .to_string();
+
+        Ok(LlmResponse {
+            content,
+            model_id: self.model.clone(),
+            input_tokens: val["prompt_eval_count"].as_u64().unwrap_or(0) as u32,
+            output_tokens: val["eval_count"].as_u64().unwrap_or(0) as u32,
         })
     }
 }
@@ -239,6 +355,21 @@ struct AmbientPassOutput {
     open_loops: Vec<String>,
 }
 
+/// Maximum number of recent compacted episode summaries re-injected into the
+/// ambient prompt window (`SPEC-04` §4, `REQ-BRN-06`).
+const MAX_RECENT_EPISODE_SUMMARIES: usize = 5;
+
+/// A cold-horizon eviction wave folded into a bounded, persistable episode
+/// (`SPEC-04` §4 rolling compaction, `REQ-BRN-06`).
+#[derive(Clone, Debug)]
+pub struct CompactedEpisode {
+    pub started_at_ms: i64,
+    pub ended_at_ms: i64,
+    /// Always produced by `mimir-guard::SpeechGuard::sanitize_outbound`.
+    pub summary: GuardedText,
+    pub entities: Vec<String>,
+}
+
 struct BrainMutableState {
     hot_window: VecDeque<WindowUtterance>,
     warm_window: WarmWindowState,
@@ -249,6 +380,7 @@ struct BrainMutableState {
     last_speech_at_ms: Option<i64>,
     last_prompt_token_estimate: usize,
     prefetch_cooldowns: HashMap<String, i64>,
+    recent_episode_summaries: VecDeque<GuardedText>,
 }
 
 /// Core sliding-window, event-driven batching, and ADHD Context Reel engine (`SPEC-04`).
@@ -259,6 +391,7 @@ pub struct SlidingWindowBrain {
     connectors: Vec<Arc<dyn ContextConnector>>,
     guard: Arc<SpeechGuard>,
     bus: EventBus,
+    store: Option<MimirStore>,
     state: Mutex<BrainMutableState>,
 }
 
@@ -278,6 +411,7 @@ impl SlidingWindowBrain {
             connectors,
             guard,
             bus,
+            store: None,
             state: Mutex::new(BrainMutableState {
                 hot_window: VecDeque::new(),
                 warm_window: WarmWindowState::default(),
@@ -288,8 +422,33 @@ impl SlidingWindowBrain {
                 last_speech_at_ms: None,
                 last_prompt_token_estimate: 0,
                 prefetch_cooldowns: HashMap::new(),
+                recent_episode_summaries: VecDeque::new(),
             }),
         }
+    }
+
+    /// Attaches a `MimirStore` so evicted cold-horizon batches are persisted as
+    /// rolling compacted episodes (`SPEC-04` §4, `REQ-BRN-06`).
+    pub fn with_store(mut self, store: MimirStore) -> Self {
+        self.store = Some(store);
+        self
+    }
+
+    /// Bounded guarded summaries of the most recently compacted episodes
+    /// (oldest first) that are re-injected into ambient prompt windows.
+    pub fn recent_episode_summaries(&self) -> Vec<GuardedText> {
+        self.state
+            .lock()
+            .expect("brain lock")
+            .recent_episode_summaries
+            .iter()
+            .cloned()
+            .collect()
+    }
+
+    /// Current warm-window state snapshot (topic breadcrumbs, entities, loops).
+    pub fn warm_window_snapshot(&self) -> WarmWindowState {
+        self.state.lock().expect("brain lock").warm_window.clone()
     }
 
     pub fn current_adhd_reel(&self) -> AdhdContextReel {
@@ -333,7 +492,7 @@ impl SlidingWindowBrain {
         let word_count = text.as_str().split_whitespace().count();
         let approx_tokens = (text.as_str().len() / 4).max(1) + 6;
 
-        let should_flush_ambient = {
+        let (should_flush_ambient, evicted_episode) = {
             let mut st = self.state.lock().expect("brain lock");
             st.hot_window.push_back(WindowUtterance {
                 utterance_id: utterance_id.clone(),
@@ -342,9 +501,9 @@ impl SlidingWindowBrain {
                 timestamp_ms: now_ms,
                 approx_tokens,
             });
-            self.enforce_sliding_window_bounds(&mut st, now_ms);
+            let evicted_episode = self.enforce_sliding_window_bounds(&mut st, now_ms);
 
-            if addressing == AddressingClass::DirectToMimir {
+            let should_flush = if addressing == AddressingClass::DirectToMimir {
                 false
             } else {
                 st.pending_utterance_ids.push(utterance_id.clone());
@@ -355,8 +514,15 @@ impl SlidingWindowBrain {
                     (now_ms - first).max(0) as u64 >= self.cfg.batch_max_staleness_ms;
                 let words_exceeded = st.pending_words >= self.cfg.batch_word_threshold;
                 words_exceeded || staleness_exceeded
-            }
+            };
+            (should_flush, evicted_episode)
         };
+
+        // Rolling cold-horizon compaction: persist the folded episode (if any)
+        // outside the brain state lock (`REQ-BRN-06`).
+        if let Some(episode) = evicted_episode {
+            self.persist_episode(&episode);
+        }
 
         if addressing == AddressingClass::DirectToMimir {
             // High-Priority Action Lane: 0 ms debounce! (`REQ-BRN-02`, `AC-013`)
@@ -452,7 +618,13 @@ impl SlidingWindowBrain {
         {
             let mut st = self.state.lock().expect("brain lock");
             for ent in &parsed.entities {
-                if !st.warm_window.active_entities.contains(ent) {
+                let norm_ent = normalize_reel_text(ent);
+                if !st
+                    .warm_window
+                    .active_entities
+                    .iter()
+                    .any(|e| normalize_reel_text(e) == norm_ent)
+                {
                     st.warm_window.active_entities.push(ent.clone());
                 }
                 let norm = ent.to_ascii_lowercase();
@@ -474,8 +646,16 @@ impl SlidingWindowBrain {
             let hysteresis_ok = force_reel_update
                 || st.adhd_reel.revision == 0
                 || elapsed_since_reel >= self.cfg.adhd_reel_min_update_interval_ms;
+            // Normalized similarity dedup: whitespace/case/punctuation-only topic
+            // deltas are NOT material changes (`SPEC-04` §6 anti-flicker).
+            let topic_materially_changed = normalize_reel_text(&new_topic)
+                != normalize_reel_text(&st.adhd_reel.right_now);
 
-            if !parsed.unchanged && !new_topic.is_empty() && new_topic != st.adhd_reel.right_now && hysteresis_ok {
+            if !parsed.unchanged
+                && !new_topic.is_empty()
+                && topic_materially_changed
+                && hysteresis_ok
+            {
                 let prev_right_now = st.adhd_reel.right_now.clone();
                 if st.adhd_reel.revision > 0 && !prev_right_now.is_empty() {
                     st.adhd_reel.where_we_came_from = enforce_word_cap(&prev_right_now, 16);
@@ -614,18 +794,32 @@ impl SlidingWindowBrain {
         hits
     }
 
-    fn enforce_sliding_window_bounds(&self, st: &mut BrainMutableState, now_ms: i64) {
+    /// Enforces the dual-horizon bounds and folds every evicted cold-horizon
+    /// utterance into a compacted episode instead of dropping it (`REQ-BRN-06`).
+    fn enforce_sliding_window_bounds(
+        &self,
+        st: &mut BrainMutableState,
+        now_ms: i64,
+    ) -> Option<CompactedEpisode> {
         let max_utts = self.cfg.max_hot_window_utterances.max(5);
+        let mut evicted: Vec<WindowUtterance> = Vec::new();
         while st.hot_window.len() > max_utts {
-            st.hot_window.pop_front();
+            if let Some(u) = st.hot_window.pop_front() {
+                evicted.push(u);
+            }
         }
         // Evict utterances older than 120 seconds when window has > 3 entries (`SPEC-04` §4).
         while st.hot_window.len() > 3 {
-            if let Some(front) = st.hot_window.front() {
-                if now_ms - front.timestamp_ms > 120_000 {
-                    st.hot_window.pop_front();
-                    continue;
+            let front_ts = st
+                .hot_window
+                .front()
+                .map(|u| u.timestamp_ms)
+                .unwrap_or(now_ms);
+            if now_ms - front_ts > 120_000 {
+                if let Some(u) = st.hot_window.pop_front() {
+                    evicted.push(u);
                 }
+                continue;
             }
             break;
         }
@@ -639,7 +833,87 @@ impl SlidingWindowBrain {
             > hot_budget
             && st.hot_window.len() > 1
         {
-            st.hot_window.pop_front();
+            if let Some(u) = st.hot_window.pop_front() {
+                evicted.push(u);
+            }
+        }
+
+        self.compact_evicted(st, evicted)
+    }
+
+    /// Folds an evicted cold-horizon span into a bounded `CompactedEpisode`
+    /// (`SPEC-04` §4, `REQ-BRN-06`): the summary prefers the warm-window topic
+    /// breadcrumb, falls back to the reel's `right_now`, and finally to a
+    /// word-capped verbatim digest. The guarded summary also enters the bounded
+    /// in-memory deque that feeds subsequent ambient prompt windows.
+    fn compact_evicted(
+        &self,
+        st: &mut BrainMutableState,
+        evicted: Vec<WindowUtterance>,
+    ) -> Option<CompactedEpisode> {
+        if evicted.is_empty() {
+            return None;
+        }
+        let started_at_ms = evicted.first().map(|u| u.timestamp_ms).unwrap_or(0);
+        let ended_at_ms = evicted
+            .last()
+            .map(|u| u.timestamp_ms)
+            .unwrap_or(started_at_ms);
+        let joined = evicted
+            .iter()
+            .map(|u| u.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let summary_text = if !st.warm_window.current_topic.is_empty() {
+            st.warm_window.current_topic.clone()
+        } else if st.adhd_reel.revision > 0 && !st.adhd_reel.right_now.is_empty() {
+            // Only trust the reel once it carries a real interpreted topic; the
+            // default placeholder ("Listening quietly...") is not a summary.
+            st.adhd_reel.right_now.clone()
+        } else {
+            enforce_word_cap(&joined, 20)
+        };
+
+        // Case-insensitive union of known warm entities and deterministically
+        // extracted entities from the evicted span (capped at 8).
+        let mut entities: Vec<String> = Vec::new();
+        for ent in st
+            .warm_window
+            .active_entities
+            .iter()
+            .chain(extract_capitalized_entities(&joined).iter())
+        {
+            if !entities.iter().any(|e| e.eq_ignore_ascii_case(ent)) {
+                entities.push(ent.clone());
+            }
+        }
+        entities.truncate(8);
+
+        let summary = self.guard.sanitize_outbound(&summary_text);
+        st.recent_episode_summaries.push_back(summary.clone());
+        while st.recent_episode_summaries.len() > MAX_RECENT_EPISODE_SUMMARIES {
+            st.recent_episode_summaries.pop_front();
+        }
+
+        Some(CompactedEpisode {
+            started_at_ms,
+            ended_at_ms,
+            summary,
+            entities,
+        })
+    }
+
+    /// Persists a compacted episode into the attached `MimirStore` (if any).
+    /// Persistence failures never break live ingestion; the summary stays in the
+    /// in-memory rolling window either way.
+    fn persist_episode(&self, episode: &CompactedEpisode) {
+        if let Some(store) = &self.store {
+            let _ = store.record_episode(
+                episode.started_at_ms,
+                episode.ended_at_ms,
+                &episode.summary,
+                &episode.entities,
+            );
         }
     }
 }
@@ -656,6 +930,19 @@ fn build_bounded_ambient_prompt(
         "[CTX] mode={:?} granola={} prev_topic=\"{}\"\n",
         ctx.mode, ctx.granola_active, st.adhd_reel.right_now
     ));
+    if !st.recent_episode_summaries.is_empty() {
+        // Recent compacted cold-horizon episodes keep evicted context reachable
+        // at constant prompt cost (`SPEC-04` §4, `REQ-BRN-06`).
+        out.push_str("[EPISODES] ");
+        for ep in st
+            .recent_episode_summaries
+            .iter()
+            .take(MAX_RECENT_EPISODE_SUMMARIES)
+        {
+            out.push_str(&format!("\"{}\"; ", ep.as_str()));
+        }
+        out.push('\n');
+    }
     if !skills.is_empty() {
         out.push_str("[SKILLS] ");
         for s in skills.iter().take(8) {
@@ -685,6 +972,20 @@ fn format_context_badge(ctx: &SituationalContext) -> String {
 
 pub fn enforce_word_cap(s: &str, max_words: usize) -> String {
     truncate_words(s, max_words)
+}
+
+/// Normalizes reel/topic/entity text (case-insensitive, whitespace-collapsed,
+/// punctuation-trimmed) so minor LLM output deltas do not spam ADHD Context
+/// Reel updates or duplicate warm-window entities (`SPEC-04` §6 anti-flicker).
+fn normalize_reel_text(s: &str) -> String {
+    s.split_whitespace()
+        .map(|w| {
+            w.trim_matches(|c: char| c.is_ascii_punctuation())
+                .to_ascii_lowercase()
+        })
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn truncate_words(s: &str, max_words: usize) -> String {
@@ -857,3 +1158,6 @@ mod tests {
         assert!(brain.last_prompt_token_estimate() <= 2_500);
     }
 }
+
+#[cfg(test)]
+mod llm_mock_tests;
