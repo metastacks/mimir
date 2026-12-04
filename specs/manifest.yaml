@@ -1,0 +1,174 @@
+# Mimir Specification Manifest
+# Consumed by humans and automated agentic harnesses to track spec dependencies,
+# architectural decisions, implementation phases, and verification gates.
+
+schema_version: "1.2"
+project:
+  name: "mimir"
+  description: "Always-on, energy-efficient Rust ambient audio, context, verbal skills, and menu bar AI companion"
+  primary_language: "rust"
+  target_platforms:
+    mvp: ["macos-aarch64"]
+    post_mvp: ["linux-x86_64", "linux-aarch64", "android-aarch64"]
+  lifecycle_stage: "active-implementation"
+  implementation_allowed: true # Approved by user; keep specs synchronized with all implementation changes
+
+decisions:
+  - id: "ADR-001"
+    title: "UI Toolkit Selection"
+    decision: "Dioxus 0.7+ (dioxus-desktop MVP -> Blitz native & Android mobile path) + tray-icon + muda + macOS NSPanel shim"
+    spec_ref: "SPEC-00"
+    status: "accepted"
+  - id: "ADR-002"
+    title: "Local-First STT Engine Strategy"
+    decision: "Two-stage local Apple Silicon pipeline: Silero VAD + sherpa-onnx streaming partials + transcribe-rs (Parakeet TDT v3 INT8 CoreML / Whisper Metal) behind swappable SttEngine trait"
+    spec_ref: "SPEC-02"
+    status: "accepted"
+  - id: "ADR-003"
+    title: "Audio Disk Archiving Mode"
+    decision: "VAD-gated 16 kHz Opus/Ogg rolling segments with 3-second pre-roll ring buffer, automatic .ogg scrub on spoken-secret hit, and rolling 14-day retention"
+    spec_ref: "SPEC-01"
+    status: "accepted"
+  - id: "ADR-004"
+    title: "AI Brain Tiered LLM Routing"
+    decision: "Provider-agnostic router: fast/cheap or local model for continuous triage, skill matching & ADHD Reel + frontier cloud model (Gemini/Claude) for direct queries & scoped skill sub-agents"
+    spec_ref: "SPEC-04"
+    status: "accepted"
+  - id: "ADR-005"
+    title: "Direct-Address & Mute Fusion Policy"
+    decision: "Layered signal fusion (Google Meet mute boost + wake phrase 'Mimir' + verbal skill triggers + pragmatic intent + fallback hotkey)"
+    spec_ref: "SPEC-03"
+    status: "accepted"
+  - id: "ADR-006"
+    title: "MVP Context Sources & Connector Transports"
+    decision: "MVP targets (1) Google Meet + in-process google-workspace Rust crate (zero shell commands), (2) Granola via MCP descriptor, (3) Obsidian via local FTS5 + obsidian-cli descriptor (never obsidian-mcp), and (5) slmrs via MCP / --json CLI descriptor; Zoom & Slack/Teams/Safari deferred to Post-MVP"
+    spec_ref: "SPEC-05"
+    status: "accepted"
+  - id: "ADR-007"
+    title: "Verbal Skills, Specialized Sub-Agents & Plugin Descriptors"
+    decision: "Progressive-disclosure Claude-compatible SKILL.md registry + plugin.toml descriptors (native_crate | mcp | cli_json | builtin_action), starting in MVP with high-level recognized verbal skills like 'Mimir, show me...' -> local browser Google Search"
+    spec_ref: "SPEC-10"
+    status: "accepted"
+  - id: "ADR-008"
+    title: "Post-STT Credential, PIN & Spoken-Secret Redaction Chokepoint"
+    decision: "Mandatory <100µs deterministic pure-Rust filter (mimir-guard: aho-corasick + linear RegexSet DFA + spoken-digit normalizer) enforced at compile time via GuardedText immediately after local STT, plus automatic .ogg disk scrub on credential hit"
+    spec_ref: "SPEC-11"
+    status: "accepted"
+
+specs:
+  - id: "SPEC-00"
+    file: "specs/00-architecture-and-stack.md"
+    title: "Architecture, Workspace & Toolkit Stack"
+    status: "approved"
+    phase: "mvp"
+    depends_on: []
+    crates: ["mimir-core", "mimir-app"]
+    requirements: ["REQ-ARCH-01", "REQ-ARCH-02", "REQ-ARCH-03", "REQ-ARCH-04"]
+
+  - id: "SPEC-01"
+    file: "specs/01-audio-capture-and-recording.md"
+    title: "Audio Capture, VAD & Disk Recording"
+    status: "approved"
+    phase: "mvp"
+    depends_on: ["SPEC-00"]
+    crates: ["mimir-audio"]
+    requirements: ["REQ-AUD-01", "REQ-AUD-02", "REQ-AUD-03", "REQ-AUD-04", "REQ-AUD-05"]
+    acceptance_criteria: ["AC-001", "AC-002", "AC-003", "AC-004"]
+
+  - id: "SPEC-11"
+    file: "specs/11-privacy-and-secret-redaction-guard.md"
+    title: "Spoken-Secret, PIN & Credential Redaction Guard"
+    status: "approved"
+    phase: "mvp"
+    depends_on: ["SPEC-00", "SPEC-01", "SPEC-02"]
+    crates: ["mimir-core", "mimir-guard", "mimir-stt", "mimir-audio"]
+    requirements: ["REQ-GRD-01", "REQ-GRD-02", "REQ-GRD-03", "REQ-GRD-04", "REQ-GRD-05"]
+    acceptance_criteria: ["AC-031", "AC-032", "AC-033", "AC-034"]
+
+  - id: "SPEC-02"
+    file: "specs/02-streaming-stt-and-tts.md"
+    title: "Streaming STT & TTS Pipeline"
+    status: "approved"
+    phase: "mvp"
+    depends_on: ["SPEC-00", "SPEC-01"]
+    crates: ["mimir-stt"]
+    requirements: ["REQ-STT-01", "REQ-STT-02", "REQ-STT-03", "REQ-STT-04", "REQ-TTS-01"]
+    acceptance_criteria: ["AC-005", "AC-006", "AC-007"]
+
+  - id: "SPEC-03"
+    file: "specs/03-context-and-mute-awareness.md"
+    title: "Context Awareness, Mute Detection & Addressing"
+    status: "approved"
+    phase: "mvp"
+    depends_on: ["SPEC-00", "SPEC-02", "SPEC-11"]
+    crates: ["mimir-context", "mimir-platform"]
+    requirements: ["REQ-CTX-01", "REQ-CTX-02", "REQ-CTX-03", "REQ-CTX-04", "REQ-CTX-05"]
+    acceptance_criteria: ["AC-008", "AC-009", "AC-010", "AC-011"]
+
+  - id: "SPEC-04"
+    file: "specs/04-sliding-window-brain-and-batching.md"
+    title: "Sliding-Window Brain & Event Batching"
+    status: "approved"
+    phase: "mvp"
+    depends_on: ["SPEC-02", "SPEC-03", "SPEC-11"]
+    crates: ["mimir-brain"]
+    requirements: ["REQ-BRN-01", "REQ-BRN-02", "REQ-BRN-03", "REQ-BRN-04", "REQ-BRN-05"]
+    acceptance_criteria: ["AC-012", "AC-013", "AC-014", "AC-015"]
+
+  - id: "SPEC-05"
+    file: "specs/05-connectors-and-ambient-retrieval.md"
+    title: "Context Connectors & Ambient Retrieval"
+    status: "approved"
+    phase: "mvp"
+    depends_on: ["SPEC-00", "SPEC-04"]
+    crates: ["mimir-connectors"]
+    requirements: ["REQ-CON-01", "REQ-CON-02", "REQ-CON-03", "REQ-CON-04", "REQ-CON-05"]
+    acceptance_criteria: ["AC-016", "AC-017", "AC-018", "AC-019"]
+
+  - id: "SPEC-06"
+    file: "specs/06-agent-actions-and-safety.md"
+    title: "Agent Actions, Pop-up Prompts & Safety"
+    status: "approved"
+    phase: "mvp"
+    depends_on: ["SPEC-04", "SPEC-07"]
+    crates: ["mimir-actions", "mimir-platform"]
+    requirements: ["REQ-ACT-01", "REQ-ACT-02", "REQ-ACT-03", "REQ-ACT-04"]
+    acceptance_criteria: ["AC-020", "AC-021", "AC-022"]
+
+  - id: "SPEC-07"
+    file: "specs/07-ui-menubar-popover-and-adhd-reel.md"
+    title: "UI: Menu Bar, Popover HUD & ADHD Context Reel"
+    status: "approved"
+    phase: "mvp"
+    depends_on: ["SPEC-00", "SPEC-04", "SPEC-06", "SPEC-10"]
+    crates: ["mimir-ui", "mimir-app"]
+    requirements: ["REQ-UI-01", "REQ-UI-02", "REQ-UI-03", "REQ-UI-04", "REQ-UI-05", "REQ-UI-06"]
+    acceptance_criteria: ["AC-023", "AC-024", "AC-025", "AC-026"]
+
+  - id: "SPEC-10"
+    file: "specs/10-skills-agents-and-plugin-descriptors.md"
+    title: "Verbal Skills, Specialized Agents & Plugin Descriptors"
+    status: "approved"
+    phase: "mvp"
+    depends_on: ["SPEC-00", "SPEC-04", "SPEC-05", "SPEC-06"]
+    crates: ["mimir-skills", "mimir-connectors"]
+    requirements: ["REQ-SKL-01", "REQ-SKL-02", "REQ-SKL-03", "REQ-SKL-04", "REQ-SKL-05"]
+    acceptance_criteria: ["AC-027", "AC-028", "AC-029", "AC-030"]
+
+  - id: "SPEC-08"
+    file: "specs/08-mvp-roadmap-and-acceptance.md"
+    title: "MVP Roadmap & Acceptance Criteria"
+    status: "approved"
+    phase: "mvp"
+    depends_on: ["SPEC-00", "SPEC-01", "SPEC-02", "SPEC-03", "SPEC-04", "SPEC-05", "SPEC-06", "SPEC-07", "SPEC-10", "SPEC-11"]
+    crates: []
+    requirements: []
+
+  - id: "SPEC-09"
+    file: "specs/09-agent-harness-and-verification.md"
+    title: "Agentic Harness & Verification Contract"
+    status: "approved"
+    phase: "mvp"
+    depends_on: ["SPEC-08"]
+    crates: ["mimir-harness"]
+    requirements: ["REQ-HRN-01", "REQ-HRN-02", "REQ-HRN-03"]

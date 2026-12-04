@@ -1,0 +1,10 @@
+/target
+**/*.rs.bk
+.DS_Store
+*.swp
+*.ogg
+*.wav
+!fixtures/audio/*.wav
+mimir.db*
+.env
+.env.*

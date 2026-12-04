@@ -1,0 +1,158 @@
+---
+id: SPEC-04
+title: Sliding-Window Brain & Event Batching
+status: approved
+phase: mvp
+depends_on:
+  - SPEC-02
+  - SPEC-03
+crates:
+  - mimir-brain
+acceptance_criteria:
+  - AC-012
+  - AC-013
+  - AC-014
+  - AC-015
+---
+
+# SPEC-04: Sliding-Window Brain & Event Batching
+
+## 1. Purpose
+
+Turn a continuous stream of raw transcriptions and situational signals into a coherent, evolving understanding of **what is happening right now** — without burning CPU, battery, or LLM tokens on every spoken word. `mimir-brain` implements an **event-driven batching engine**, a **dual-horizon sliding window**, a **tiered provider-agnostic LLM router**, and the structured **ADHD Context Reel** synthesizer.
+
+---
+
+## 2. Requirements
+
+- `REQ-BRN-01`: `mimir-brain` MUST maintain a bounded dual-horizon sliding window (**Hot Verbatim Window** + **Warm Compressed State**) so prompt sizes remain constant and predictable even across multi-hour conversations.
+- `REQ-BRN-02`: Background interpretation MUST be strictly **event-driven and batched** — zero LLM calls during silence, coalescing bursty speech into semantic batches, while allowing `DirectToMimir` utterances to bypass batching with zero artificial delay.
+- `REQ-BRN-03`: All LLM interactions MUST route through a provider-agnostic `LlmProvider` trait supporting tiered routing (**Fast/Ambient Tier** vs. **Deep/Action Tier**) across cloud APIs (Gemini, Anthropic, OpenAI-compatible) and local models (Ollama / MLX).
+- `REQ-BRN-04`: `mimir-brain` MUST synthesize and maintain the **ADHD Context Reel** — a strictly bounded 3-part orientation anchor (*Right Now*, *Where We Came From*, *Open Loop / Next*) with anti-flicker hysteresis so it stays calm and readable.
+- `REQ-BRN-05`: Background analysis MUST extract candidate entities, topics, and document references to trigger asynchronous ambient prefetching from `mimir-connectors` (`SPEC-05`) with strict deduplication and cooldowns.
+
+---
+
+## 3. Event-Driven Batching State Machine
+
+Instead of polling on a fixed timer or calling an LLM per sentence, `mimir-brain` runs an event-driven coalescer with two priority lanes:
+
+```mermaid
+flowchart TD
+    IN["Incoming Events:<br/>TranscriptEvent::Final<br/>SituationalContextChanged<br/>GranolaSnippetUpdated<br/>ConnectorResultsArrived"] --> ROUTE{"Priority Router"}
+
+    ROUTE -->|"DirectToMimir /<br/>Verbal Skill Trigger /<br/>User Typed Prompt"| FASTLANE["High-Priority Skill & Action Lane<br/>(0 ms debounce -> Skill Matcher / Tier-2 LLM)"]
+    ROUTE -->|"MeetingSpeech /<br/>AmbientThought /<br/>ContextShift"| BATCH["Ambient Batch Accumulator"]
+
+    BATCH --> CHECK{"Flush Trigger Met?<br/>1. 4s silence after new speech<br/>2. >= 50 new words accumulated<br/>3. >= 15s since first buffered word<br/>4. Meeting start/end shift"}
+    CHECK -- "No" --> WAIT["Sleep (0% CPU, 0 tokens)"]
+    CHECK -- "Yes" --> AMBIENT["Ambient Interpretation Pass<br/>(Fast/Local Tier LLM + Skill Index)"]
+
+    AMBIENT --> OUT1["Update Warm Window + Topic Graph"]
+    AMBIENT --> OUT2["Update ADHD Context Reel<br/>(only if materially changed)"]
+    AMBIENT --> OUT3["Emit Entity/Query Hints -> Connectors<br/>+ Surface Suggested Skill Chips"]
+
+    FASTLANE --> OUT4["Run Fast Skill (e.g. 'show-me' Google Search)<br/>or Scoped Skill Sub-Agent -> Popover + Actions"]
+```
+
+### Token & Cost Guardrails
+- **Silence = Zero Spend**: Once buffered speech flushes, no further ambient LLM call executes until a new utterance or major context change arrives.
+- **Per-Hour Token Budget**: Configurable soft cap (e.g., `max_ambient_calls_per_hour = 120`, average ~2/min during active speaking, 0/min during silence) with graceful degradation to longer batch intervals if approached.
+- **Prompt Caching**: System instructions, meeting metadata, and warm state are placed in a stable prefix order to maximize provider prompt caching (Gemini / Anthropic).
+
+---
+
+## 4. Dual-Horizon Sliding Window Memory
+
+| Horizon | Capacity / Span | Contents | Purpose |
+|---|---|---|---|
+| **Hot Window** (Verbatim Ring) | Last `120 s` OR `25` utterances (whichever is smaller, capped at `~1,500` tokens) | Exact timestamped utterances (tagged `You [Muted]`, `You [Meeting]`, `Mimir`, plus synced Granola recent snippets if available) | Resolves pronouns (*"open that doc"*, *"what did he just say about budget?"*) and immediate conversational nuance. |
+| **Warm Window** (Structured Rolling State) | Current session / last `30 min` (capped at `~600` tokens JSON) | `current_topic`, `topic_history[]` (ordered breadcrumb of last 5 topics), `active_entities[]` (people, projects, docs), `decisions[]`, `open_questions[]`, `surfaced_docs[]` | Preserves "where we came from" across topic jumps without growing context linearly with meeting length. |
+| **Long-Term / Episodic Store** | SQLite `mimir.db` (FTS5) + optional `slmrs` | Persisted finalized transcripts, session summaries, action audit trail, retrieved document links | Enables *"what were we talking about earlier today?"* and cross-day retrieval. |
+
+---
+
+## 5. Tiered LLM Router (`ADR-004`)
+
+| Tier | Workload | Recommended Providers (Configurable) | Latency Target |
+|---|---|---|---|
+| **Tier 1: Fast / Ambient** | Sliding-window summarization, topic shift detection, entity extraction for prefetching, pragmatic direct-address scoring, **ADHD Context Reel** updates | Gemini Flash (e.g., `gemini-2.5-flash` / `gemini-3-flash`), Claude Haiku, or local Apple Silicon **Ollama / MLX** (e.g., Qwen/Gemma 4B–8B quantized) | `< 1.2 s` |
+| **Tier 2: Deep / Action** | Answering direct voice/text queries, synthesizing retrieved Obsidian + Gmail + Docs + Sheets evidence, proposing structured actions or pop-up clarification questions | Frontier cloud model (Gemini Pro / Claude Sonnet) or user-selected model via OpenAI-compatible/native API | `< 2.5 s` first token (streaming) |
+
+### Offline Resilience
+- If network connectivity drops or cloud API keys are absent, `mimir-brain` gracefully degrades:
+  - Audio capture, disk archiving, local STT, and local Obsidian FTS5 search continue uninterrupted.
+  - If a local Tier 1 model (Ollama/MLX) is configured, the ADHD Reel and ambient triage continue offline; otherwise, the UI clearly shows *"Offline — Live Transcript Active (Cloud Brain Paused)"*.
+
+---
+
+## 6. The "ADHD Context Reel" Synthesis Contract
+
+The **ADHD Context Reel** is a signature Mimir feature designed to eliminate meeting drift and context-switching whiplash in **under 2 seconds of visual glance time**.
+
+### Strict Output Schema (`AdhdContextReel`)
+
+```rust
+// Conceptual interface contract (specification only)
+
+pub struct AdhdContextReel {
+    /// Short, concrete statement of what is happening RIGHT NOW (<= 14 words).
+    /// Example: "Reviewing Q3 Intel Panther Lake Quickstart priorities with Kelly."
+    pub right_now: String,
+
+    /// Compact breadcrumb of where the conversation just came from (<= 14 words).
+    /// Example: "Wrapped up ROSCon report handoff and Berlin demo screen logistics."
+    pub where_we_came_from: String,
+
+    /// 1 to 2 crisp bullets of active open loops, questions, or your next cue (<= 12 words each).
+    /// Example: ["Open: Confirm Oct 5 dry-run date", "Linked: Panther Lake QBR Notes (Obsidian)"]
+    pub active_threads: Vec<String>, // len 0..=2
+
+    /// High-level mode label shown as a compact pill (e.g., "Meeting · Muted", "Deep Work").
+    pub context_badge: String,
+
+    /// Topic epoch counter; incremented only on meaningful topic shift (anti-flicker).
+    pub revision: u64,
+    pub updated_at_ms: i64,
+}
+```
+
+### Anti-Flicker & Quality Invariants
+1. **Strict Brevity**: The LLM prompt and Rust post-validator enforce word limits (`right_now <= 16 words`, `where_we_came_from <= 16 words`, max `2` items in `active_threads`). No paragraphs!
+2. **Hysteresis (No Jitter)**: The ambient pass receives the *previous* `AdhdContextReel` and MUST return `unchanged: true` unless the topic, decision state, or active open loop has materially changed. Minimum visual update interval: `8 seconds` (unless a direct query or meeting transition happens).
+3. **Transition Continuity**: When `right_now` changes to a new topic, the previous `right_now` summarizes cleanly into `where_we_came_from` so you always see the thread connecting where you were to where you are now.
+
+---
+
+## 7. Interpretation Stream Events (for the Live Popover)
+
+As `mimir-brain` processes batches, it emits transparent, human-readable **Interpretation Events** to the UI so you can watch Mimir organize and understand what's happening in real time:
+
+```rust
+pub enum BrainEvent {
+    BatchStarted { utterance_ids: Vec<UtteranceId> },
+    InterpretationNote {
+        id: EventId,
+        timestamp_ms: i64,
+        summary: String,           // e.g., "Topic shifted -> Q3 Budget Spreadsheet"
+        extracted_entities: Vec<String>,
+        triggered_searches: Vec<String>,
+    },
+    AdhdReelUpdated(AdhdContextReel),
+    AssistantStreamDelta { interaction_id: InteractionId, delta_text: String },
+    AssistantResponseComplete {
+        interaction_id: InteractionId,
+        markdown: String,
+        citations: Vec<ContextCitation>,
+        proposed_actions: Vec<ProposedAction>,
+    },
+    ClarificationRequested(UserPromptRequest), // Triggers pop-up question box (SPEC-06/07)
+}
+```
+
+---
+
+## 8. Non-Goals (MVP)
+
+- Autonomous long-running multi-step background agent workflows (e.g., rewriting codebases or multi-hour research jobs) — MVP brain focuses on fast ambient comprehension, single-hop/two-hop context lookup, and responsive interactive assistance.
+- Fine-tuning custom LLMs on user audio/transcripts.
