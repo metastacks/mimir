@@ -3261,6 +3261,7 @@ name = "mimir-skills"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "mimir-actions",
  "mimir-core",
  "mimir-guard",
