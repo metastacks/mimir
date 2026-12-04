@@ -5,12 +5,16 @@ use mimir_core::{
     OpenTarget,
 };
 use mimir_guard::SpeechGuard;
+use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderValue};
+use reqwest::StatusCode;
 use serde::Deserialize;
 use std::path::Path;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::process::Command;
+use tokio::sync::RwLock;
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct PluginDescriptor {
@@ -114,6 +118,24 @@ pub fn validate_descriptor_safety(desc: &PluginDescriptor) -> Result<()> {
 /// MCP Streamable HTTP connector (e.g., Granola `https://mcp.granola.ai/mcp`, `SPEC-10`).
 pub type MockMcpSearchFn = Arc<dyn Fn(&str) -> Vec<ContextItem> + Send + Sync>;
 
+/// MCP protocol version negotiated during the `initialize` handshake
+/// (`SPEC-05` `REQ-CON-07`).
+pub const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
+
+/// Streamable-HTTP session header: the server assigns its value on the
+/// `initialize` response and the client echoes it on every subsequent request.
+const MCP_SESSION_ID_HEADER: &str = "mcp-session-id";
+
+/// Live handshake state for one MCP Streamable HTTP endpoint.
+#[derive(Default)]
+struct McpHandshakeState {
+    /// `true` once the `initialize` + `notifications/initialized` round completed.
+    initialized: bool,
+    /// Server-assigned session id echoed on every subsequent request (may stay `None`
+    /// for stateless servers, which then re-handshake per logical session).
+    session_id: Option<String>,
+}
+
 pub struct McpStreamableHttpConnector {
     id: String,
     source: ContextSource,
@@ -122,6 +144,13 @@ pub struct McpStreamableHttpConnector {
     client: reqwest::Client,
     guard: Arc<SpeechGuard>,
     mock_handler: Option<MockMcpSearchFn>,
+    /// Explicit token override (tests / config-injected credentials); falls back to keyring.
+    static_token: Option<String>,
+    /// First entry of the descriptor's `allowed_tools` (e.g., Granola `search_meetings`).
+    search_tool: String,
+    handshake: RwLock<McpHandshakeState>,
+    handshake_lock: tokio::sync::Mutex<()>,
+    next_rpc_id: AtomicU64,
 }
 
 impl McpStreamableHttpConnector {
@@ -142,6 +171,11 @@ impl McpStreamableHttpConnector {
         } else {
             ContextSource::Plugin(desc.plugin.id.clone())
         };
+        let search_tool = mcp
+            .allowed_tools
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "search_meetings".to_string());
         Ok(Self {
             id: desc.plugin.id.clone(),
             source,
@@ -150,6 +184,11 @@ impl McpStreamableHttpConnector {
             client: reqwest::Client::new(),
             guard,
             mock_handler: None,
+            static_token: None,
+            search_tool,
+            handshake: RwLock::new(McpHandshakeState::default()),
+            handshake_lock: tokio::sync::Mutex::new(()),
+            next_rpc_id: AtomicU64::new(1),
         })
     }
 
@@ -158,12 +197,252 @@ impl McpStreamableHttpConnector {
         self
     }
 
+    /// Injects an explicit bearer token (integration tests / configured credentials).
+    /// `None` restores the default OS-keyring lookup.
+    pub fn with_static_token(mut self, token: Option<String>) -> Self {
+        self.static_token = token;
+        self
+    }
+
     fn bearer_token(&self) -> Option<String> {
+        if let Some(tok) = self
+            .static_token
+            .as_ref()
+            .filter(|t| !t.trim().is_empty())
+        {
+            return Some(tok.clone());
+        }
         let user = std::env::var("USER").unwrap_or_else(|_| "default".to_string());
         keyring::Entry::new("mimir", &format!("mcp_token:{}:{user}", self.id))
             .ok()
             .and_then(|e| e.get_password().ok())
             .filter(|t| !t.trim().is_empty())
+    }
+
+    fn next_rpc_id(&self) -> u64 {
+        self.next_rpc_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Builds the `tools/call` JSON-RPC 2.0 request for this connector's search tool.
+    fn build_tools_call_rpc(&self, rpc_id: u64, query: &ContextQuery) -> serde_json::Value {
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": rpc_id,
+            "method": "tools/call",
+            "params": {
+                "name": self.search_tool,
+                "arguments": {
+                    "query": query.query_text.as_str(),
+                    "limit": query.max_results,
+                }
+            }
+        })
+    }
+
+    /// POSTs one JSON-RPC 2.0 message (request or notification) with the Streamable
+    /// HTTP headers: `Accept: application/json, text/event-stream`, bearer auth, and
+    /// the captured `mcp-session-id` once the handshake completed.
+    async fn post_jsonrpc(
+        &self,
+        body: &serde_json::Value,
+        token: &str,
+    ) -> Result<reqwest::Response> {
+        let session_header = self.handshake.read().await.session_id.clone();
+        let mut req = self
+            .client
+            .post(&self.endpoint)
+            .bearer_auth(token)
+            .header(ACCEPT, "application/json, text/event-stream")
+            .timeout(self.timeout)
+            .json(body);
+        if let Some(session) = session_header {
+            req = req.header(MCP_SESSION_ID_HEADER, HeaderValue::from_str(&session)?);
+        }
+        Ok(req.send().await?)
+    }
+
+    /// Runs the full MCP Streamable HTTP handshake: `initialize` request (capturing
+    /// the server's `mcp-session-id` response header) followed by the
+    /// `notifications/initialized` notification (`REQ-CON-07`).
+    async fn ensure_initialized(&self, token: &str) -> Result<()> {
+        if self.handshake.read().await.initialized {
+            return Ok(());
+        }
+        // Serialize concurrent handshakes, then re-check under the lock.
+        let _serial = self.handshake_lock.lock().await;
+        if self.handshake.read().await.initialized {
+            return Ok(());
+        }
+
+        let rpc_id = self.next_rpc_id();
+        let init = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": rpc_id,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": MCP_PROTOCOL_VERSION,
+                "capabilities": {},
+                "clientInfo": {
+                    "name": "mimir",
+                    "version": env!("CARGO_PKG_VERSION"),
+                }
+            }
+        });
+        let resp = self.post_jsonrpc(&init, token).await?;
+        let val = self.decode_rpc_response(resp, rpc_id).await?;
+        let result = val
+            .get("result")
+            .cloned()
+            .context("MCP initialize response missing result object")?;
+        if result.get("protocolVersion").and_then(|v| v.as_str()).is_none() {
+            bail!("MCP initialize response missing protocolVersion string");
+        }
+
+        // Notify the server the client is ready (202 Accepted, empty body expected).
+        let notification = serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized"
+        });
+        let resp = self.post_jsonrpc(&notification, token).await?;
+        let status = resp.status();
+        if !status.is_success() {
+            bail!("MCP notifications/initialized rejected with HTTP {status}");
+        }
+
+        // decode_rpc_response captured the session header (if any); flip to initialized.
+        self.handshake.write().await.initialized = true;
+        Ok(())
+    }
+
+    /// Decodes one JSON-RPC response, transparently handling both Streamable HTTP
+    /// content types: `application/json` (single response object) and
+    /// `text/event-stream` (SSE `data:` frames, filtering out notifications and
+    /// server-initiated requests that do not match `expected_id`).
+    async fn decode_rpc_response(
+        &self,
+        resp: reqwest::Response,
+        expected_id: u64,
+    ) -> Result<serde_json::Value> {
+        let status = resp.status();
+        let content_type = resp
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+
+        // Servers may re-assert the session id on any response; capture it.
+        if let Some(session) = resp
+            .headers()
+            .get(MCP_SESSION_ID_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .filter(|s| !s.is_empty())
+        {
+            self.handshake.write().await.session_id = Some(session.to_string());
+        }
+
+        if !status.is_success() {
+            bail!("MCP endpoint {} returned HTTP {status}", self.endpoint);
+        }
+
+        let body = resp.text().await?;
+        let val = if content_type.starts_with("text/event-stream") {
+            extract_jsonrpc_response_from_sse(&body, expected_id)?
+        } else {
+            serde_json::from_str(&body).context("parsing MCP application/json response")?
+        };
+
+        if let Some(err) = val.get("error").filter(|e| !e.is_null()) {
+            let code = err["code"].as_i64().unwrap_or(0);
+            let message = err["message"].as_str().unwrap_or("unknown error");
+            bail!("MCP JSON-RPC error {code}: {message}");
+        }
+        Ok(val)
+    }
+
+    /// Sends the `tools/call` search request, re-handshaking exactly once if the
+    /// server reports the session expired (HTTP 404/410 per the Streamable HTTP spec).
+    async fn call_search_tool(
+        &self,
+        token: &str,
+        query: &ContextQuery,
+    ) -> Result<serde_json::Value> {
+        let mut rpc_id = self.next_rpc_id();
+        let mut resp = self
+            .post_jsonrpc(&self.build_tools_call_rpc(rpc_id, query), token)
+            .await?;
+
+        let session_was_initialized = self.handshake.read().await.initialized;
+        if session_was_initialized
+            && matches!(resp.status(), StatusCode::NOT_FOUND | StatusCode::GONE)
+        {
+            // Expired session: reset handshake state and retry once with a fresh id.
+            *self.handshake.write().await = McpHandshakeState::default();
+            self.ensure_initialized(token).await?;
+            rpc_id = self.next_rpc_id();
+            resp = self
+                .post_jsonrpc(&self.build_tools_call_rpc(rpc_id, query), token)
+                .await?;
+        }
+
+        self.decode_rpc_response(resp, rpc_id).await
+    }
+}
+
+/// Extracts the JSON-RPC 2.0 response for `expected_id` from an SSE
+/// (`text/event-stream`) body. Follows the Server-Sent Events framing rules:
+/// `data:` lines accumulate until a blank line dispatches the event, `:`-prefixed
+/// comment lines and `event:`/`id:` fields are ignored, and a single optional space
+/// after the field colon is stripped. Frames that are notifications or
+/// server-initiated requests (no matching `id`) are skipped. Any buffered event at
+/// EOF is flushed so servers omitting the trailing blank line still decode.
+pub fn extract_jsonrpc_response_from_sse(
+    body: &str,
+    expected_id: u64,
+) -> Result<serde_json::Value> {
+    let mut data_buffer: Vec<String> = Vec::new();
+
+    let flush = |buffer: &mut Vec<String>| -> Option<Result<serde_json::Value>> {
+        if buffer.is_empty() {
+            return None;
+        }
+        let joined = buffer.join("\n");
+        buffer.clear();
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(&joined) else {
+            return None; // Non-JSON keep-alive/comment payload: skip.
+        };
+        let is_expected_response = jsonrpc_id_matches(&val, expected_id)
+            && (val.get("result").is_some() || val.get("error").is_some());
+        is_expected_response.then(|| Ok(val))
+    };
+
+    for line in body.lines() {
+        if line.is_empty() {
+            if let Some(found) = flush(&mut data_buffer) {
+                return found;
+            }
+            continue;
+        }
+        if let Some(field_value) = line.strip_prefix("data:") {
+            let value = field_value.strip_prefix(' ').unwrap_or(field_value);
+            data_buffer.push(value.to_string());
+        }
+        // `event:`, `id:`, and `:`-comment lines carry no JSON-RPC payload.
+    }
+    if let Some(found) = flush(&mut data_buffer) {
+        return found;
+    }
+    bail!("no SSE data frame carried a JSON-RPC response with id {expected_id}")
+}
+
+/// Matches a JSON-RPC response `id` against the expected numeric request id.
+/// The MCP spec allows string or number ids, and well-behaved servers echo the
+/// client's id verbatim — accept both numeric and numeric-as-string forms.
+fn jsonrpc_id_matches(val: &serde_json::Value, expected_id: u64) -> bool {
+    match &val["id"] {
+        serde_json::Value::Number(n) => n.as_u64() == Some(expected_id),
+        serde_json::Value::String(s) => s.parse::<u64>() == Ok(expected_id),
+        _ => false,
     }
 }
 
@@ -197,31 +476,10 @@ impl ContextConnector for McpStreamableHttpConnector {
             return Ok(Vec::new());
         };
 
-        let rpc = serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "tools/call",
-            "params": {
-                "name": "search_meetings",
-                "arguments": {
-                    "query": query.query_text.as_str(),
-                    "limit": query.max_results,
-                }
-            }
-        });
+        // Full Streamable HTTP flow: initialize handshake -> tools/call (JSON or SSE).
+        self.ensure_initialized(&token).await?;
+        let val = self.call_search_tool(&token, query).await?;
 
-        let resp = self
-            .client
-            .post(&self.endpoint)
-            .bearer_auth(token)
-            .header("Accept", "application/json, text/event-stream")
-            .timeout(self.timeout)
-            .json(&rpc)
-            .send()
-            .await?
-            .error_for_status()?;
-
-        let val: serde_json::Value = resp.json().await?;
         let mut out = Vec::new();
         if let Some(content) = val["result"]["content"].as_array() {
             for entry in content.iter().take(query.max_results) {
@@ -386,6 +644,48 @@ mod tests {
     use std::collections::BTreeMap;
     use std::time::Instant;
     use tempfile::tempdir;
+
+    #[test]
+    fn sse_parser_skips_comments_notifications_and_matches_response_id() {
+        let body = ": keep-alive\n\n\
+             event: message\n\
+             data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\",\"params\":{}}\n\n\
+             event: message\n\
+             data: {\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"content\":[]}}\n\n\
+             event: message\n\
+             data: {\"jsonrpc\":\"2.0\",\"id\":8,\"result\":{\"content\":[]}}\n\n";
+        let val = extract_jsonrpc_response_from_sse(body, 7).expect("id 7 response present");
+        assert_eq!(val["id"], 7);
+        assert!(val["result"].is_object());
+
+        // A different expected id finds the other frame.
+        let val8 = extract_jsonrpc_response_from_sse(body, 8).expect("id 8 response present");
+        assert_eq!(val8["id"], 8);
+    }
+
+    #[test]
+    fn sse_parser_joins_multiline_data_and_tolerates_missing_space_and_final_newline() {
+        // JSON split across two `data:` lines (joined with \n per SSE), `data:`without
+        // the optional space, no trailing blank line at EOF.
+        let body = "event: message\n\
+             data:{\"jsonrpc\": \"2.0\",\n\
+             data: \"id\": 12, \"result\": {\"ok\": true}}";
+        let val = extract_jsonrpc_response_from_sse(body, 12).expect("flushed at EOF");
+        assert_eq!(val["id"], 12);
+        assert_eq!(val["result"]["ok"], true);
+    }
+
+    #[test]
+    fn sse_parser_errors_when_no_matching_response_frame() {
+        let body = "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\n\n";
+        assert!(extract_jsonrpc_response_from_sse(body, 3).is_err());
+        assert!(extract_jsonrpc_response_from_sse("", 3).is_err());
+        // A JSON-RPC error object still matches and is returned for error reporting.
+        let err_body = "data: {\"jsonrpc\":\"2.0\",\"id\":4,\"error\":{\"code\":-1}}\n\n";
+        let val =
+            extract_jsonrpc_response_from_sse(err_body, 4).expect("error frame still matches");
+        assert_eq!(val["error"]["code"], -1);
+    }
 
     struct MockGwsBackend;
 

@@ -31,6 +31,7 @@ Give Mimir real-time situational awareness of **why** audio is occurring (e.g., 
 - `REQ-CTX-03`: When Granola is actively recording/tracking the current meeting, Mimir MUST recognize Granola as the primary meeting scribe, avoid duplicating full meeting-note responsibilities, and instead focus on live personal context, side-channel interaction, and ambient knowledge lookup.
 - `REQ-CTX-04`: Every finalized utterance MUST receive an `AddressingDecision` (`DirectToMimir`, `MeetingSpeech`, `AmbientThought`, `UncertainAsk`) with explainable signal weights and optional `matched_skill_id` (`SPEC-10`) logged for debugging and tuning.
 - `REQ-CTX-05`: Mimir MUST support a global keyboard shortcut (configurable, e.g., `⌥ + Space` or double-tap modifier) and explicit wake/skill phrases (`"Mimir, ..."`, `"Mimir, show me ..."`) as deterministic overrides that always work even if mute detection is unavailable.
+- `REQ-CTX-06`: Calendar correlation MUST use a **10-minute upcoming lead window**: an event starting within `<= 10 min` (or already in progress) emits a `google-calendar` probe signal (`mimir-context::CalendarMeetingWindow` / `CalendarProbe`) that flips `SoloAmbient -> MeetingUpcoming`, and an **active window** (`start <= now < end`) merges the event title, attendees, and conference URL (with a Meet/Zoom platform hint) into `SituationalContext.active_meeting`. Events further than 10 minutes out or already finished MUST NOT emit a signal, and Calendar API failures MUST degrade gracefully to a benign empty signal.
 
 ---
 
@@ -40,7 +41,7 @@ Each probe runs inside `mimir-platform` (behind an OS-agnostic `ContextProbe` tr
 
 | Signal Source | Mechanism (macOS MVP) | Cadence / Trigger | Output Fields |
 |---|---|---|---|
-| **Google Calendar** | In-process `google-workspace` crate (`SPEC-05`) | Every 5 min + local timer at event boundaries | `meeting_title`, `start/end`, `attendees[]`, `meeting_url`, `agenda_snippet` |
+| **Google Calendar** | In-process `google-workspace` crate (`SPEC-05`) feeding `mimir-context::CalendarProbe` (a `ContextProbe` adapter over the `CalendarMeetingWindow` correlation helper, `REQ-CTX-06`) | Every 5 min + local timer at event boundaries | `meeting_title`, `start/end`, `attendees[]`, `meeting_url`, `agenda_snippet` |
 | **Active App / Window** | `NSWorkspace` active app + window metadata | Event-driven on app switch + 3 s poll while in meeting | `frontmost_app`, `window_title`, `active_meeting_app` |
 | **Google Meet (Chrome / Brave / Arc)** | **Primary (Recommended)**: Lightweight MV3 companion browser extension pushing Meet URL + mic button state over `127.0.0.1` WebSocket/Native Messaging.<br/>**Fallback**: Optional AppleScript tab probe (requires browser *"Allow JS from Apple Events"*). | Push-on-change (extension) or 2 s poll only when Chromium browser running | `meet_code`, `tab_title`, `in_call: bool`, `conf_mute: Muted / Unmuted / Unknown` |
 | **Granola Status** | Official Granola MCP (`https://mcp.granola.ai/mcp`) via `rmcp` plugin descriptor + macOS process check | Checked when meeting starts + every 60 s during meeting | `granola_active: bool`, `granola_meeting_id`, `recent_notes_snippet` |
@@ -58,7 +59,7 @@ Each probe runs inside `mimir-platform` (behind an OS-agnostic `ContextProbe` tr
 stateDiagram-v2
     [*] --> SoloAmbient
 
-    SoloAmbient --> MeetingUpcoming: Calendar event T-5m
+    SoloAmbient --> MeetingUpcoming: Calendar event T-10m (REQ-CTX-06)
     MeetingUpcoming --> InMeetingUnmuted: Call app/tab active & unmuted
     MeetingUpcoming --> InMeetingMuted: Call app/tab active & muted
     MeetingUpcoming --> SoloAmbient: Event passed, no call detected
@@ -72,9 +73,12 @@ stateDiagram-v2
 ```
 
 ### Correlation Logic
-1. If a Calendar event is active (`now ∈ [start - 5m, end + 15m]`) **AND** a matching Meet URL / Zoom process / Granola session is detected → **Confirmed Meeting** (`confidence = High`), binding attendees, agenda, and Granola ID into the session.
-2. If a Zoom/Meet call is active with **no** matching calendar event → **Ad-Hoc Meeting** (`confidence = Medium`, title derived from tab/window or Granola).
-3. If a Calendar event is scheduled **but** no call app/browser/Granola is active → **Scheduled-Not-Joined** (do not assume muted; remain in `SoloAmbient` with soft awareness).
+1. If a Calendar event is **upcoming within 10 minutes** (`start - now <= 10 min`, `REQ-CTX-06`), the `google-calendar` probe (`mimir-context::CalendarProbe` over `correlate_meeting_window`) emits a signal that flips the mode to `MeetingUpcoming` and scaffolds `active_meeting` with the event title, attendees, and conference URL (Meet/Zoom platform hint derived from the URL).
+2. If a Calendar event is **active** (`now ∈ [start, end]`) **AND** a matching Meet URL / Zoom process / Granola session is detected → **Confirmed Meeting** (`confidence = High`), binding attendees, agenda, and Granola ID into the session; without a detected call the calendar title & attendees stay merged into `SituationalContext.active_meeting` (scheduled-not-joined soft awareness).
+3. If a Zoom/Meet call is active with **no** matching calendar event → **Ad-Hoc Meeting** (`confidence = Medium`, title derived from tab/window or Granola).
+4. If a Calendar event is scheduled **but** more than 10 minutes out (or already finished), no calendar signal is emitted → **Scheduled-Not-Joined** (remain in `SoloAmbient` with soft awareness).
+
+> `mimir-context::CalendarMeetingWindow` implements this classification: `window_state(now)` returns `Upcoming { starts_in_ms }` for `start - 10 min <= now < start`, `Active { remaining_ms }` for `start <= now < end`, and `None` otherwise. `correlate_meeting_window(events, now)` prefers active events (most recently started) over upcoming ones (earliest starting). Calendar API failures degrade to a benign empty probe signal (`REQ-CTX-02`-style safe degradation).
 
 ---
 
@@ -147,6 +151,39 @@ pub struct AddressingDecision {
     pub score: f32,
     pub reasons: Vec<String>,
 }
+```
+
+### Calendar Meeting-Window Contracts (`mimir-context`, `REQ-CTX-06`)
+
+```rust
+// Conceptual interface contracts (specification only)
+
+pub struct CalendarEventInfo {
+    pub id: String,
+    pub title: String,
+    pub start_ms: i64,
+    pub end_ms: i64,
+    pub attendees: Vec<String>,
+    pub meeting_url: Option<String>, // Meet / Zoom / Teams conference URL
+}
+
+pub enum MeetingWindowState {
+    Upcoming { starts_in_ms: i64 }, // start - 10 min <= now < start
+    Active { remaining_ms: i64 },   // start <= now < end
+}
+
+pub struct CalendarMeetingWindow {
+    pub event: CalendarEventInfo,
+    pub state: MeetingWindowState,
+}
+
+#[async_trait]
+pub trait CalendarEventSource: Send + Sync {
+    async fn fetch_upcoming_events(&self, now_ms: i64) -> Result<Vec<CalendarEventInfo>>;
+}
+
+// CalendarProbe implements ContextProbe (id "google-calendar") and converts the
+// correlated window into a PartialContextSignal fused by ContextEngine.
 ```
 
 ---

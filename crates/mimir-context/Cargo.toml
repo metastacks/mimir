@@ -7,6 +7,9 @@ license.workspace = true
 [dependencies]
 mimir-core.workspace = true
 anyhow.workspace = true
+async-trait.workspace = true
+tracing.workspace = true
 
 [dev-dependencies]
 mimir-guard.workspace = true
+tokio.workspace = true

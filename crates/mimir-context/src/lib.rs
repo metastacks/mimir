@@ -1,6 +1,13 @@
 //! `mimir-context`: Situational context correlation (Google Calendar + Google Meet + Granola)
 //! and layered side-channel Addressing Fusion (`SPEC-03`, `ADR-005`, `AC-008`–`AC-011`).
 
+pub mod calendar;
+
+pub use calendar::{
+    correlate_meeting_window, CalendarEventInfo, CalendarEventSource, CalendarMeetingWindow,
+    CalendarProbe, MeetingWindowState, CALENDAR_PROBE_SOURCE_ID, MEETING_UPCOMING_LEAD_MS,
+};
+
 use anyhow::Result;
 use mimir_core::{
     ActiveMeeting, AddressingClass, AddressingDecision, ContextMode, ContextProbe, EventBus,

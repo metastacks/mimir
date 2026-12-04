@@ -22,7 +22,8 @@ google-workspace.workspace = true
 aes-gcm.workspace = true
 base64.workspace = true
 keyring.workspace = true
-zeroize.workspace = true
+zeroize = { workspace = true, features = ["derive"] }
+chrono.workspace = true
 notify.workspace = true
 
 [dev-dependencies]
