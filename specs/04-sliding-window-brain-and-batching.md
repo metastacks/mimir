@@ -19,7 +19,7 @@ acceptance_criteria:
 
 ## 1. Purpose
 
-Turn a continuous stream of raw transcriptions and situational signals into a coherent, evolving understanding of **what is happening right now** — without burning CPU, battery, or LLM tokens on every spoken word. `mimir-brain` implements an **event-driven batching engine**, a **dual-horizon sliding window**, a **tiered provider-agnostic LLM router**, and the structured **ADHD Context Reel** synthesizer.
+Turn a continuous stream of raw transcriptions and situational signals into a coherent, evolving understanding of **what is happening right now** — without burning CPU, battery, or LLM tokens on every spoken word. `mimir-brain` implements an **event-driven batching engine**, a **dual-horizon sliding window** with **rolling cold-horizon episode compaction** into SQLite, a **tiered provider-agnostic LLM router** with structured-JSON provider modes and local fallback, and the structured **ADHD Context Reel** synthesizer.
 
 ---
 
@@ -30,6 +30,8 @@ Turn a continuous stream of raw transcriptions and situational signals into a co
 - `REQ-BRN-03`: All LLM interactions MUST route through a provider-agnostic `LlmProvider` trait supporting tiered routing (**Fast/Ambient Tier** vs. **Deep/Action Tier**) across cloud APIs (Gemini, Anthropic, OpenAI-compatible) and local models (Ollama / MLX).
 - `REQ-BRN-04`: `mimir-brain` MUST synthesize and maintain the **ADHD Context Reel** — a strictly bounded 3-part orientation anchor (*Right Now*, *Where We Came From*, *Open Loop / Next*) with anti-flicker hysteresis so it stays calm and readable.
 - `REQ-BRN-05`: Background analysis MUST extract candidate entities, topics, and document references to trigger asynchronous ambient prefetching from `mimir-connectors` (`SPEC-05`) with strict deduplication and cooldowns.
+- `REQ-BRN-06`: Utterances evicted from the Hot Window MUST be compacted into bounded **episodes** (`started_at_ms`, `ended_at_ms`, guarded `summary`, `entities`) and persisted through `MimirStore::record_episode` into the SQLite `episodes` table (`id`, `started_at_ms`, `ended_at_ms`, `summary`, `entities_json`) whenever a `MimirStore` is attached; the most recent compacted episode summaries (bounded to `5`) MUST be re-injected into subsequent ambient prompt windows under an `[EPISODES]` prefix so long conversations retain cold-horizon context at constant prompt cost.
+- `REQ-BRN-07`: All structured ambient passes set `LlmRequest.expect_json = true`; the Gemini provider MUST then set `generationConfig.responseMimeType = "application/json"`, the Ollama provider MUST call `POST {endpoint}/api/chat` with `"stream": false` and `"format": "json"`, and `LlmRouter::with_fallback` MUST degrade offline or failed cloud/local provider calls to the deterministic `LocalHeuristicLlmProvider` without surfacing errors to the user.
 
 ---
 
@@ -68,7 +70,20 @@ flowchart TD
 |---|---|---|---|
 | **Hot Window** (Verbatim Ring) | Last `120 s` OR `25` utterances (whichever is smaller, capped at `~1,500` tokens) | Exact timestamped utterances (tagged `You [Muted]`, `You [Meeting]`, `Mimir`, plus synced Granola recent snippets if available) | Resolves pronouns (*"open that doc"*, *"what did he just say about budget?"*) and immediate conversational nuance. |
 | **Warm Window** (Structured Rolling State) | Current session / last `30 min` (capped at `~600` tokens JSON) | `current_topic`, `topic_history[]` (ordered breadcrumb of last 5 topics), `active_entities[]` (people, projects, docs), `decisions[]`, `open_questions[]`, `surfaced_docs[]` | Preserves "where we came from" across topic jumps without growing context linearly with meeting length. |
-| **Long-Term / Episodic Store** | SQLite `mimir.db` (FTS5) + optional `slmrs` | Persisted finalized transcripts, session summaries, action audit trail, retrieved document links | Enables *"what were we talking about earlier today?"* and cross-day retrieval. |
+| **Long-Term / Episodic Store** | SQLite `mimir.db` (FTS5) + optional `slmrs` | Persisted finalized transcripts, **rolling compacted episodes** (`episodes` table), session summaries, action audit trail, retrieved document links | Enables *"what were we talking about earlier today?"* and cross-day retrieval. |
+
+### Rolling Cold-Horizon Compaction (`REQ-BRN-06`)
+
+When the dual-horizon window evicts cold utterances (capacity cap, `120 s` age, or token budget), the evicted span is folded into an episode instead of being dropped:
+
+| Episode field | Source |
+|---|---|
+| `started_at_ms` / `ended_at_ms` | First / last evicted utterance timestamps |
+| `summary` | Warm-window topic breadcrumb (fallback: reel `right_now`, then a word-capped verbatim digest), always re-sanitized through `mimir-guard` into `GuardedText` before persistence |
+| `entities_json` | Case-insensitive union of warm-window active entities and deterministically extracted entities from the evicted span (capped at `8`) |
+
+- Persistence uses `MimirStore::record_episode` (accepting only guarded summaries, `REQ-GRD-01`) and retrieval uses `MimirStore::recent_episodes(limit)`, newest first. `SlidingWindowBrain::with_store(store)` attaches the store; without one, compaction still runs fully in memory.
+- The brain keeps a bounded in-memory deque of the `5` most recent episode summaries and prefixes them into every ambient prompt (`[EPISODES] "…"; "…"`) so evicted context stays reachable for continuity resolution without growing the prompt.
 
 ---
 
@@ -83,6 +98,16 @@ flowchart TD
 - If network connectivity drops or cloud API keys are absent, `mimir-brain` gracefully degrades:
   - Audio capture, disk archiving, local STT, and local Obsidian FTS5 search continue uninterrupted.
   - If a local Tier 1 model (Ollama/MLX) is configured, the ADHD Reel and ambient triage continue offline; otherwise, the UI clearly shows *"Offline — Live Transcript Active (Cloud Brain Paused)"*.
+
+### Structured-JSON Provider Contract (`REQ-BRN-07`)
+
+| Provider | Transport | Structured JSON mode (`expect_json = true`) |
+|---|---|---|
+| `GeminiLlmProvider` | `POST {endpoint}/v1beta/models/{model}:generateContent` with `x-goog-api-key` header (key from OS Keychain / `GEMINI_API_KEY`) | `generationConfig.responseMimeType = "application/json"` |
+| `OllamaLlmProvider` | `POST {endpoint}/api/chat` with `"stream": false` | `"format": "json"` (Ollama native structured output) |
+| `LocalHeuristicLlmProvider` | In-process deterministic synthesis | Always emits valid ambient JSON |
+
+- `LlmRouter::new(fast, deep)` installs the deterministic `LocalHeuristicLlmProvider` as the universal fallback; `LlmRouter::with_fallback(fast, deep, fallback)` accepts an explicit fallback provider. Unavailable or failing (HTTP / network / parse) primary providers degrade transparently to the fallback so ambient comprehension never hard-fails (`AC-012`), and `fallback_calls` counts every degradation for observability.
 
 ---
 
@@ -121,6 +146,7 @@ pub struct AdhdContextReel {
 1. **Strict Brevity**: The LLM prompt and Rust post-validator enforce word limits (`right_now <= 16 words`, `where_we_came_from <= 16 words`, max `2` items in `active_threads`). No paragraphs!
 2. **Hysteresis (No Jitter)**: The ambient pass receives the *previous* `AdhdContextReel` and MUST return `unchanged: true` unless the topic, decision state, or active open loop has materially changed. Minimum visual update interval: `8 seconds` (unless a direct query or meeting transition happens).
 3. **Transition Continuity**: When `right_now` changes to a new topic, the previous `right_now` summarizes cleanly into `where_we_came_from` so you always see the thread connecting where you were to where you are now.
+4. **Normalized Similarity Dedup**: Topic and reel comparisons are normalized (case-insensitive, whitespace-collapsed, punctuation-trimmed) before the `right_now` equality check, so minor casing/whitespace deltas from the LLM never spam reel updates; the same normalization dedupes warm-window `active_entities` case-insensitively.
 
 ---
 
