@@ -338,7 +338,7 @@ impl SileroStatefulCore {
             return self.last;
         }
         let frames: Vec<f32> = self.pending.drain(..usable).collect();
-        for frame in frames.chunks_exact(VAD_FRAME_SAMPLES) {
+        for frame in frames.as_chunks::<VAD_FRAME_SAMPLES>().0 {
             self.last = self.score_frame(frame);
             self.frames += 1;
         }
@@ -426,7 +426,7 @@ impl SileroStatefulCore {
 
 enum SileroBackend {
     /// Verified model active: stateful 512-sample frame tracking.
-    Silero(SileroStatefulCore),
+    Silero(Box<SileroStatefulCore>),
     /// Clean fallback: pure-Rust energy-spectral detector.
     Energy(EnergySpectralVad),
 }
@@ -459,7 +459,7 @@ impl SileroHybridVad {
                 path = ?cfg.model_path,
                 "Silero VAD v5 model verified; stateful 512-sample core active"
             );
-            SileroBackend::Silero(SileroStatefulCore::new())
+            SileroBackend::Silero(Box::new(SileroStatefulCore::new()))
         } else {
             match &status {
                 SileroModelStatus::HashMismatch {
@@ -736,7 +736,9 @@ mod tests {
         // Loud pseudo-speech: crosses the 0.55 start threshold almost immediately.
         let loud: Vec<f32> = (0..6).flat_map(|i| speechlike(i, 0.14)).collect();
         let probs_loud: Vec<f32> = loud
-            .chunks_exact(VAD_FRAME_SAMPLES)
+            .as_chunks::<VAD_FRAME_SAMPLES>()
+            .0
+            .iter()
             .map(|f| vad.speech_probability(f))
             .collect();
         assert!(probs_loud[0] >= 0.55, "first voiced frame should start, got {:?}", probs_loud);
@@ -748,7 +750,9 @@ mod tests {
         let mut quiet_vad = active_hybrid(dir.path());
         let quiet: Vec<f32> = (0..6).flat_map(|i| speechlike(i, 0.035)).collect();
         let probs_quiet: Vec<f32> = quiet
-            .chunks_exact(VAD_FRAME_SAMPLES)
+            .as_chunks::<VAD_FRAME_SAMPLES>()
+            .0
+            .iter()
             .map(|f| quiet_vad.speech_probability(f))
             .collect();
         assert!(
@@ -788,11 +792,15 @@ mod tests {
         // Determinism: identical input streams yield identical probabilities.
         let stream: Vec<f32> = (0..10).flat_map(|i| speechlike(i, 0.14)).collect();
         let pa: Vec<f32> = stream
-            .chunks_exact(VAD_FRAME_SAMPLES)
+            .as_chunks::<VAD_FRAME_SAMPLES>()
+            .0
+            .iter()
             .map(|f| a.speech_probability(f))
             .collect();
         let pb: Vec<f32> = stream
-            .chunks_exact(VAD_FRAME_SAMPLES)
+            .as_chunks::<VAD_FRAME_SAMPLES>()
+            .0
+            .iter()
             .map(|f| b.speech_probability(f))
             .collect();
         assert_eq!(pa, pb, "identical streams must produce identical probabilities");
@@ -838,7 +846,7 @@ mod tests {
         let batch: Vec<f32> = (0..4).flat_map(|i| speechlike(i, 0.14)).collect();
         let px_batch = x.speech_probability(&batch);
         let mut px_chunked = 0.0;
-        for chunk in batch.chunks_exact(VAD_FRAME_SAMPLES) {
+        for chunk in batch.as_chunks::<VAD_FRAME_SAMPLES>().0 {
             px_chunked = y.speech_probability(chunk);
         }
         assert_eq!(x.frames_processed(), y.frames_processed());
@@ -887,7 +895,7 @@ mod tests {
         assert!(SILERO_VAD_V5_SHA256.bytes().all(|b| b.is_ascii_hexdigit()));
         assert!(SILERO_VAD_V5_DOWNLOAD_URL.starts_with("https://"));
         assert!(SILERO_VAD_V5_DOWNLOAD_URL.ends_with(SILERO_VAD_V5_FILENAME));
-        assert!(SILERO_VAD_V5_APPROX_BYTES > 2_000_000);
+        const { assert!(SILERO_VAD_V5_APPROX_BYTES > 2_000_000) };
     }
 
     #[test]
