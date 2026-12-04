@@ -1,7 +1,7 @@
 ---
 id: SPEC-00
 title: Architecture, Workspace & Toolkit Stack
-status: approved
+status: verified
 phase: mvp
 depends_on: []
 crates:

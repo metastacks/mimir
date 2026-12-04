@@ -1,0 +1,8 @@
+id: "AC-028"
+description: "Verbal skill 'Mimir, show me...' invokes show-me-web-search and opens Google Search tab"
+context_mode: "InMeetingMuted"
+granola_active: true
+spoken_transcript: "Mimir, show me Intel Panther Lake NPU specs"
+expect_addressing: "DirectToMimir"
+expect_skill_id: "show-me-web-search"
+expect_opened_url_contains: "https://www.google.com/search?q=Intel%20Panther%20Lake%20NPU%20specs"

@@ -1,0 +1,7 @@
+id: "AC-009"
+description: "Muted side-channel request during Google Meet triggers DirectToMimir and opens matched Sheet"
+context_mode: "InMeetingMuted"
+granola_active: true
+spoken_transcript: "pull up the H1/Q3 Enablement Matrix"
+expect_addressing: "DirectToMimir"
+expect_opened_url_contains: "docs.google.com/spreadsheets/d/sheet_enablement_1"

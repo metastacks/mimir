@@ -1,0 +1,27 @@
+[package]
+name = "mimir-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "mimir"
+path = "src/main.rs"
+
+[dependencies]
+mimir-core.workspace = true
+mimir-guard.workspace = true
+mimir-audio.workspace = true
+mimir-stt.workspace = true
+mimir-context.workspace = true
+mimir-brain.workspace = true
+mimir-skills.workspace = true
+mimir-connectors.workspace = true
+mimir-actions.workspace = true
+mimir-platform.workspace = true
+mimir-ui.workspace = true
+anyhow.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+ringbuf.workspace = true

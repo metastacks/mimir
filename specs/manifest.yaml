@@ -10,8 +10,8 @@ project:
   target_platforms:
     mvp: ["macos-aarch64"]
     post_mvp: ["linux-x86_64", "linux-aarch64", "android-aarch64"]
-  lifecycle_stage: "active-implementation"
-  implementation_allowed: true # Approved by user; keep specs synchronized with all implementation changes
+  lifecycle_stage: "mvp-verified"
+  implementation_allowed: true # Keep specs synchronized with all feature changes until pre-release freeze
 
 decisions:
   - id: "ADR-001"
@@ -59,7 +59,7 @@ specs:
   - id: "SPEC-00"
     file: "specs/00-architecture-and-stack.md"
     title: "Architecture, Workspace & Toolkit Stack"
-    status: "approved"
+    status: "verified"
     phase: "mvp"
     depends_on: []
     crates: ["mimir-core", "mimir-app"]
@@ -68,7 +68,7 @@ specs:
   - id: "SPEC-01"
     file: "specs/01-audio-capture-and-recording.md"
     title: "Audio Capture, VAD & Disk Recording"
-    status: "approved"
+    status: "verified"
     phase: "mvp"
     depends_on: ["SPEC-00"]
     crates: ["mimir-audio"]
@@ -78,7 +78,7 @@ specs:
   - id: "SPEC-11"
     file: "specs/11-privacy-and-secret-redaction-guard.md"
     title: "Spoken-Secret, PIN & Credential Redaction Guard"
-    status: "approved"
+    status: "verified"
     phase: "mvp"
     depends_on: ["SPEC-00", "SPEC-01", "SPEC-02"]
     crates: ["mimir-core", "mimir-guard", "mimir-stt", "mimir-audio"]
@@ -88,7 +88,7 @@ specs:
   - id: "SPEC-02"
     file: "specs/02-streaming-stt-and-tts.md"
     title: "Streaming STT & TTS Pipeline"
-    status: "approved"
+    status: "verified"
     phase: "mvp"
     depends_on: ["SPEC-00", "SPEC-01"]
     crates: ["mimir-stt"]
@@ -98,7 +98,7 @@ specs:
   - id: "SPEC-03"
     file: "specs/03-context-and-mute-awareness.md"
     title: "Context Awareness, Mute Detection & Addressing"
-    status: "approved"
+    status: "verified"
     phase: "mvp"
     depends_on: ["SPEC-00", "SPEC-02", "SPEC-11"]
     crates: ["mimir-context", "mimir-platform"]
@@ -108,7 +108,7 @@ specs:
   - id: "SPEC-04"
     file: "specs/04-sliding-window-brain-and-batching.md"
     title: "Sliding-Window Brain & Event Batching"
-    status: "approved"
+    status: "verified"
     phase: "mvp"
     depends_on: ["SPEC-02", "SPEC-03", "SPEC-11"]
     crates: ["mimir-brain"]
@@ -118,7 +118,7 @@ specs:
   - id: "SPEC-05"
     file: "specs/05-connectors-and-ambient-retrieval.md"
     title: "Context Connectors & Ambient Retrieval"
-    status: "approved"
+    status: "verified"
     phase: "mvp"
     depends_on: ["SPEC-00", "SPEC-04"]
     crates: ["mimir-connectors"]
@@ -128,7 +128,7 @@ specs:
   - id: "SPEC-06"
     file: "specs/06-agent-actions-and-safety.md"
     title: "Agent Actions, Pop-up Prompts & Safety"
-    status: "approved"
+    status: "verified"
     phase: "mvp"
     depends_on: ["SPEC-04", "SPEC-07"]
     crates: ["mimir-actions", "mimir-platform"]
@@ -138,7 +138,7 @@ specs:
   - id: "SPEC-07"
     file: "specs/07-ui-menubar-popover-and-adhd-reel.md"
     title: "UI: Menu Bar, Popover HUD & ADHD Context Reel"
-    status: "approved"
+    status: "verified"
     phase: "mvp"
     depends_on: ["SPEC-00", "SPEC-04", "SPEC-06", "SPEC-10"]
     crates: ["mimir-ui", "mimir-app"]
@@ -148,7 +148,7 @@ specs:
   - id: "SPEC-10"
     file: "specs/10-skills-agents-and-plugin-descriptors.md"
     title: "Verbal Skills, Specialized Agents & Plugin Descriptors"
-    status: "approved"
+    status: "verified"
     phase: "mvp"
     depends_on: ["SPEC-00", "SPEC-04", "SPEC-05", "SPEC-06"]
     crates: ["mimir-skills", "mimir-connectors"]
@@ -158,7 +158,7 @@ specs:
   - id: "SPEC-08"
     file: "specs/08-mvp-roadmap-and-acceptance.md"
     title: "MVP Roadmap & Acceptance Criteria"
-    status: "approved"
+    status: "verified"
     phase: "mvp"
     depends_on: ["SPEC-00", "SPEC-01", "SPEC-02", "SPEC-03", "SPEC-04", "SPEC-05", "SPEC-06", "SPEC-07", "SPEC-10", "SPEC-11"]
     crates: []
@@ -167,7 +167,7 @@ specs:
   - id: "SPEC-09"
     file: "specs/09-agent-harness-and-verification.md"
     title: "Agentic Harness & Verification Contract"
-    status: "approved"
+    status: "verified"
     phase: "mvp"
     depends_on: ["SPEC-08"]
     crates: ["mimir-harness"]

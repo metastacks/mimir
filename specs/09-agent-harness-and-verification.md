@@ -1,7 +1,7 @@
 ---
 id: SPEC-09
 title: Agentic Harness & Verification Contract
-status: approved
+status: verified
 phase: mvp
 depends_on:
   - SPEC-08

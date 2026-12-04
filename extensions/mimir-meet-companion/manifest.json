@@ -1,0 +1,14 @@
+{
+  "manifest_version": 3,
+  "name": "Mimir Google Meet Mute Companion",
+  "version": "0.1.0",
+  "description": "Pushes Google Meet call and microphone mute transitions to local Mimir menu bar daemon over 127.0.0.1.",
+  "content_scripts": [
+    {
+      "matches": ["https://meet.google.com/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ],
+  "host_permissions": ["http://127.0.0.1:47831/*"]
+}

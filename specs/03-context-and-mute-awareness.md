@@ -1,7 +1,7 @@
 ---
 id: SPEC-03
 title: Context Awareness, Mute Detection & Addressing
-status: approved
+status: verified
 phase: mvp
 depends_on:
   - SPEC-00

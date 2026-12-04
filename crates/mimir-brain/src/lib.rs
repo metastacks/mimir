@@ -1,0 +1,858 @@
+//! `mimir-brain`: Dual-horizon Sliding Window, event-driven coalescing batcher,
+//! provider-agnostic tiered LLM router (Gemini / Ollama / local heuristic fallback),
+//! and anti-flicker **ADHD Context Reel** synthesizer (`SPEC-04`, `ADR-004`, `AC-012`–`AC-015`).
+
+use anyhow::{Context, Result};
+use async_trait::async_trait;
+use mimir_core::config::BrainConfig;
+use mimir_core::{
+    AddressingClass, AdhdContextReel, BrainEvent, ContextConnector, ContextItem, ContextMode,
+    ContextQuery, EventBus, EventId, GuardedText, InteractionId, LlmProvider, LlmRequest,
+    LlmResponse, LlmTier, MimirEvent, RetrievalMode, SituationalContext, SkillSummary, UtteranceId,
+};
+use mimir_guard::SpeechGuard;
+use mimir_skills::SkillRunner;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+#[derive(Clone, Debug)]
+pub struct WindowUtterance {
+    pub utterance_id: UtteranceId,
+    pub speaker_tag: String,
+    pub text: GuardedText,
+    pub timestamp_ms: i64,
+    pub approx_tokens: usize,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct WarmWindowState {
+    pub current_topic: String,
+    pub topic_history: VecDeque<String>, // bounded <= 5 breadcrumbs
+    pub active_entities: Vec<String>,
+    pub open_loops: Vec<String>,
+}
+
+/// Tiered provider-agnostic LLM router (`ADR-004`).
+pub struct LlmRouter {
+    fast: Arc<dyn LlmProvider>,
+    deep: Arc<dyn LlmProvider>,
+    fallback: Arc<dyn LlmProvider>,
+    pub fast_calls: AtomicU64,
+    pub deep_calls: AtomicU64,
+}
+
+impl LlmRouter {
+    pub fn new(fast: Arc<dyn LlmProvider>, deep: Arc<dyn LlmProvider>) -> Self {
+        Self {
+            fast,
+            deep,
+            fallback: Arc::new(LocalHeuristicLlmProvider),
+            fast_calls: AtomicU64::new(0),
+            deep_calls: AtomicU64::new(0),
+        }
+    }
+
+    pub fn total_calls(&self) -> u64 {
+        self.fast_calls.load(Ordering::Relaxed) + self.deep_calls.load(Ordering::Relaxed)
+    }
+
+    pub async fn complete(&self, req: &LlmRequest) -> Result<LlmResponse> {
+        let primary = match req.tier {
+            LlmTier::FastAmbient => {
+                self.fast_calls.fetch_add(1, Ordering::Relaxed);
+                &self.fast
+            }
+            LlmTier::DeepAction => {
+                self.deep_calls.fetch_add(1, Ordering::Relaxed);
+                &self.deep
+            }
+        };
+
+        if primary.is_available() {
+            if let Ok(resp) = primary.complete(req).await {
+                return Ok(resp);
+            }
+        }
+        self.fallback.complete(req).await
+    }
+}
+
+/// Cloud Gemini API provider reading `GEMINI_API_KEY` from OS Keychain or env (`AC-019`).
+pub struct GeminiLlmProvider {
+    model: String,
+    client: reqwest::Client,
+}
+
+impl GeminiLlmProvider {
+    pub fn new(model: impl Into<String>) -> Self {
+        Self {
+            model: model.into(),
+            client: reqwest::Client::new(),
+        }
+    }
+
+    fn resolve_api_key() -> Option<String> {
+        if let Ok(k) = std::env::var("GEMINI_API_KEY") {
+            if !k.trim().is_empty() {
+                return Some(k);
+            }
+        }
+        let user = std::env::var("USER").unwrap_or_else(|_| "default".to_string());
+        keyring::Entry::new("mimir", &format!("gemini_api_key:{user}"))
+            .ok()
+            .and_then(|e| e.get_password().ok())
+            .filter(|k| !k.trim().is_empty())
+    }
+}
+
+#[async_trait]
+impl LlmProvider for GeminiLlmProvider {
+    fn id(&self) -> &str {
+        "gemini"
+    }
+
+    fn is_available(&self) -> bool {
+        Self::resolve_api_key().is_some()
+    }
+
+    async fn complete(&self, req: &LlmRequest) -> Result<LlmResponse> {
+        let key = Self::resolve_api_key().context("GEMINI_API_KEY not configured")?;
+        let url = format!(
+            "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent",
+            self.model
+        );
+        let mut generation_config = serde_json::json!({
+            "maxOutputTokens": req.max_output_tokens,
+            "temperature": 0.2,
+        });
+        if req.expect_json {
+            generation_config["responseMimeType"] = serde_json::json!("application/json");
+        }
+
+        let body = serde_json::json!({
+            "systemInstruction": {
+                "parts": [{ "text": req.system_prompt }]
+            },
+            "contents": [{
+                "role": "user",
+                "parts": [{ "text": req.user_prompt.as_str() }]
+            }],
+            "generationConfig": generation_config,
+        });
+
+        let resp = self
+            .client
+            .post(&url)
+            .header("x-goog-api-key", key)
+            .json(&body)
+            .send()
+            .await?
+            .error_for_status()?;
+        let val: serde_json::Value = resp.json().await?;
+        let text = val["candidates"][0]["content"]["parts"][0]["text"]
+            .as_str()
+            .unwrap_or("{}")
+            .to_string();
+
+        Ok(LlmResponse {
+            content: text,
+            model_id: self.model.clone(),
+            input_tokens: val["usageMetadata"]["promptTokenCount"]
+                .as_u64()
+                .unwrap_or(0) as u32,
+            output_tokens: val["usageMetadata"]["candidatesTokenCount"]
+                .as_u64()
+                .unwrap_or(0) as u32,
+        })
+    }
+}
+
+/// Offline / zero-key deterministic local synthesizer & fallback (`SPEC-04` §5).
+pub struct LocalHeuristicLlmProvider;
+
+#[async_trait]
+impl LlmProvider for LocalHeuristicLlmProvider {
+    fn id(&self) -> &str {
+        "local-heuristic"
+    }
+
+    fn is_available(&self) -> bool {
+        true
+    }
+
+    async fn complete(&self, req: &LlmRequest) -> Result<LlmResponse> {
+        let prompt = req.user_prompt.as_str();
+        if req.expect_json {
+            // Extract latest utterance line for deterministic offline topic/entity synthesis.
+            let last_line = prompt
+                .lines()
+                .rev()
+                .find(|l| l.starts_with("[UTT]"))
+                .map(|l| l.trim_start_matches("[UTT]").trim())
+                .unwrap_or("Listening quietly");
+            let entities = extract_capitalized_entities(last_line);
+            let right_now = truncate_words(last_line, 12);
+            let open_loop = if last_line.contains('?') {
+                vec![truncate_words(last_line, 10)]
+            } else if let Some(first_ent) = entities.first() {
+                vec![format!("Active focus: {first_ent}")]
+            } else {
+                Vec::new()
+            };
+            let json = serde_json::json!({
+                "unchanged": false,
+                "topic": right_now,
+                "entities": entities,
+                "open_loops": open_loop,
+            });
+            Ok(LlmResponse {
+                content: json.to_string(),
+                model_id: "local-heuristic".to_string(),
+                input_tokens: (prompt.len() / 4) as u32,
+                output_tokens: 48,
+            })
+        } else {
+            Ok(LlmResponse {
+                content: format!(
+                    "Here is what Mimir captured from your active sliding window:\n\n{}",
+                    truncate_words(prompt, 40)
+                ),
+                model_id: "local-heuristic".to_string(),
+                input_tokens: (prompt.len() / 4) as u32,
+                output_tokens: 36,
+            })
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct AmbientPassOutput {
+    #[serde(default)]
+    unchanged: bool,
+    #[serde(default)]
+    topic: String,
+    #[serde(default)]
+    entities: Vec<String>,
+    #[serde(default)]
+    open_loops: Vec<String>,
+}
+
+struct BrainMutableState {
+    hot_window: VecDeque<WindowUtterance>,
+    warm_window: WarmWindowState,
+    adhd_reel: AdhdContextReel,
+    pending_utterance_ids: Vec<UtteranceId>,
+    pending_words: usize,
+    first_buffered_at_ms: Option<i64>,
+    last_speech_at_ms: Option<i64>,
+    last_prompt_token_estimate: usize,
+    prefetch_cooldowns: HashMap<String, i64>,
+}
+
+/// Core sliding-window, event-driven batching, and ADHD Context Reel engine (`SPEC-04`).
+pub struct SlidingWindowBrain {
+    cfg: BrainConfig,
+    router: Arc<LlmRouter>,
+    skill_runner: Arc<SkillRunner>,
+    connectors: Vec<Arc<dyn ContextConnector>>,
+    guard: Arc<SpeechGuard>,
+    bus: EventBus,
+    state: Mutex<BrainMutableState>,
+}
+
+impl SlidingWindowBrain {
+    pub fn new(
+        cfg: BrainConfig,
+        router: Arc<LlmRouter>,
+        skill_runner: Arc<SkillRunner>,
+        connectors: Vec<Arc<dyn ContextConnector>>,
+        guard: Arc<SpeechGuard>,
+        bus: EventBus,
+    ) -> Self {
+        Self {
+            cfg,
+            router,
+            skill_runner,
+            connectors,
+            guard,
+            bus,
+            state: Mutex::new(BrainMutableState {
+                hot_window: VecDeque::new(),
+                warm_window: WarmWindowState::default(),
+                adhd_reel: AdhdContextReel::default(),
+                pending_utterance_ids: Vec::new(),
+                pending_words: 0,
+                first_buffered_at_ms: None,
+                last_speech_at_ms: None,
+                last_prompt_token_estimate: 0,
+                prefetch_cooldowns: HashMap::new(),
+            }),
+        }
+    }
+
+    pub fn current_adhd_reel(&self) -> AdhdContextReel {
+        self.state.lock().expect("brain lock").adhd_reel.clone()
+    }
+
+    pub fn last_prompt_token_estimate(&self) -> usize {
+        self.state
+            .lock()
+            .expect("brain lock")
+            .last_prompt_token_estimate
+    }
+
+    /// Ingests a finalized guarded utterance, immediately routing `DirectToMimir` (`0 ms` delay)
+    /// or accumulating ambient speech in the event-driven batcher (`AC-012`, `AC-013`).
+    pub async fn ingest_utterance(
+        &self,
+        utterance_id: UtteranceId,
+        text: GuardedText,
+        quarantined_secret: bool,
+        addressing: AddressingClass,
+        confidence_pct: u8,
+        ctx: &SituationalContext,
+        skills: &[SkillSummary],
+        now_ms: i64,
+    ) -> Result<()> {
+        // Quarantined secret utterances NEVER enter LLM prompts or external searches (`SPEC-11`).
+        if quarantined_secret {
+            return Ok(());
+        }
+
+        let speaker_tag = match addressing {
+            AddressingClass::DirectToMimir => "You->Mimir",
+            AddressingClass::AmbientThought | AddressingClass::UncertainAsk => "You[Muted]",
+            AddressingClass::MeetingSpeech => "You[Meeting]",
+            AddressingClass::SoloSpeech => "You",
+        }
+        .to_string();
+
+        let word_count = text.as_str().split_whitespace().count();
+        let approx_tokens = (text.as_str().len() / 4).max(1) + 6;
+
+        let should_flush_ambient = {
+            let mut st = self.state.lock().expect("brain lock");
+            st.hot_window.push_back(WindowUtterance {
+                utterance_id: utterance_id.clone(),
+                speaker_tag,
+                text: text.clone(),
+                timestamp_ms: now_ms,
+                approx_tokens,
+            });
+            self.enforce_sliding_window_bounds(&mut st, now_ms);
+
+            if addressing == AddressingClass::DirectToMimir {
+                false
+            } else {
+                st.pending_utterance_ids.push(utterance_id.clone());
+                st.pending_words += word_count;
+                st.last_speech_at_ms = Some(now_ms);
+                let first = *st.first_buffered_at_ms.get_or_insert(now_ms);
+                let staleness_exceeded =
+                    (now_ms - first).max(0) as u64 >= self.cfg.batch_max_staleness_ms;
+                let words_exceeded = st.pending_words >= self.cfg.batch_word_threshold;
+                words_exceeded || staleness_exceeded
+            }
+        };
+
+        if addressing == AddressingClass::DirectToMimir {
+            // High-Priority Action Lane: 0 ms debounce! (`REQ-BRN-02`, `AC-013`)
+            self.handle_direct_request(Some(&utterance_id), &text, confidence_pct, ctx, now_ms)
+                .await?;
+            return Ok(());
+        }
+
+        if should_flush_ambient {
+            self.flush_ambient_batch(ctx, skills, now_ms, false).await?;
+        }
+
+        Ok(())
+    }
+
+    /// Periodic / idle timer check: does ZERO work and makes ZERO LLM calls during silence
+    /// once buffered utterances have settled (`AC-012`).
+    pub async fn on_quiet_tick(
+        &self,
+        ctx: &SituationalContext,
+        skills: &[SkillSummary],
+        now_ms: i64,
+    ) -> Result<bool> {
+        let ready = {
+            let st = self.state.lock().expect("brain lock");
+            if st.pending_utterance_ids.is_empty() {
+                false
+            } else if let Some(last) = st.last_speech_at_ms {
+                (now_ms - last).max(0) as u64 >= self.cfg.batch_quiet_window_ms
+            } else {
+                true
+            }
+        };
+        if ready {
+            self.flush_ambient_batch(ctx, skills, now_ms, false).await?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    pub async fn flush_ambient_batch(
+        &self,
+        ctx: &SituationalContext,
+        skills: &[SkillSummary],
+        now_ms: i64,
+        force_reel_update: bool,
+    ) -> Result<()> {
+        let (batch_ids, prompt_str, token_est) = {
+            let mut st = self.state.lock().expect("brain lock");
+            if st.pending_utterance_ids.is_empty() && !force_reel_update {
+                return Ok(());
+            }
+            let ids = std::mem::take(&mut st.pending_utterance_ids);
+            st.pending_words = 0;
+            st.first_buffered_at_ms = None;
+
+            let prompt = build_bounded_ambient_prompt(&st, ctx, skills, self.cfg.max_context_tokens);
+            let est = (prompt.len() / 4).max(1);
+            st.last_prompt_token_estimate = est;
+            (ids, prompt, est)
+        };
+        let _ = token_est;
+
+        if !batch_ids.is_empty() {
+            self.bus
+                .publish(MimirEvent::Brain(BrainEvent::BatchStarted {
+                    utterance_ids: batch_ids,
+                }));
+        }
+
+        let guarded_prompt = self.guard.sanitize_outbound(&prompt_str);
+        let req = LlmRequest {
+            tier: LlmTier::FastAmbient,
+            system_prompt: "Return JSON: {\"unchanged\":bool,\"topic\":\"<=14 words\",\"entities\":[],\"open_loops\":[\"<=12 words\"]}".to_string(),
+            user_prompt: guarded_prompt,
+            expect_json: true,
+            max_output_tokens: 200,
+        };
+
+        let resp = self.router.complete(&req).await?;
+        let parsed: AmbientPassOutput =
+            serde_json::from_str(&resp.content).unwrap_or(AmbientPassOutput {
+                unchanged: true,
+                topic: String::new(),
+                entities: Vec::new(),
+                open_loops: Vec::new(),
+            });
+
+        let mut queries_to_prefetch: Vec<String> = Vec::new();
+        let mut emitted_reel: Option<AdhdContextReel> = None;
+
+        {
+            let mut st = self.state.lock().expect("brain lock");
+            for ent in &parsed.entities {
+                if !st.warm_window.active_entities.contains(ent) {
+                    st.warm_window.active_entities.push(ent.clone());
+                }
+                let norm = ent.to_ascii_lowercase();
+                let cooldown_ms = 300_000i64; // 5-minute deduplication cache (`AC-017`)
+                let allow = st
+                    .prefetch_cooldowns
+                    .get(&norm)
+                    .map(|&prev| now_ms - prev >= cooldown_ms)
+                    .unwrap_or(true);
+                if allow {
+                    st.prefetch_cooldowns.insert(norm, now_ms);
+                    queries_to_prefetch.push(ent.clone());
+                }
+            }
+
+            let new_topic = enforce_word_cap(&parsed.topic, 16);
+            let badge = format_context_badge(ctx);
+            let elapsed_since_reel = now_ms - st.adhd_reel.updated_at_ms;
+            let hysteresis_ok = force_reel_update
+                || st.adhd_reel.revision == 0
+                || elapsed_since_reel >= self.cfg.adhd_reel_min_update_interval_ms;
+
+            if !parsed.unchanged && !new_topic.is_empty() && new_topic != st.adhd_reel.right_now && hysteresis_ok {
+                let prev_right_now = st.adhd_reel.right_now.clone();
+                if st.adhd_reel.revision > 0 && !prev_right_now.is_empty() {
+                    st.adhd_reel.where_we_came_from = enforce_word_cap(&prev_right_now, 16);
+                    st.warm_window.topic_history.push_back(prev_right_now);
+                    while st.warm_window.topic_history.len() > 5 {
+                        st.warm_window.topic_history.pop_front();
+                    }
+                }
+                st.warm_window.current_topic = new_topic.clone();
+                st.adhd_reel.right_now = new_topic;
+                st.adhd_reel.active_threads = parsed
+                    .open_loops
+                    .into_iter()
+                    .take(2)
+                    .map(|s| enforce_word_cap(&s, 12))
+                    .collect();
+                st.adhd_reel.context_badge = badge;
+                st.adhd_reel.revision += 1;
+                st.adhd_reel.updated_at_ms = now_ms;
+                emitted_reel = Some(st.adhd_reel.clone());
+            } else if st.adhd_reel.context_badge != badge {
+                st.adhd_reel.context_badge = badge;
+            }
+        }
+
+        if let Some(reel) = emitted_reel {
+            self.bus.publish(MimirEvent::Brain(BrainEvent::InterpretationNote {
+                id: EventId::new(),
+                timestamp_ms: now_ms,
+                summary: format!("Topic -> {}", reel.right_now),
+                extracted_entities: parsed.entities,
+                triggered_searches: queries_to_prefetch.clone(),
+            }));
+            self.bus
+                .publish(MimirEvent::Brain(BrainEvent::AdhdReelUpdated(reel)));
+        }
+
+        // Asynchronous deduplicated prefetch across configured connectors (`SPEC-05`, `AC-017`).
+        for q in queries_to_prefetch.into_iter().take(2) {
+            let items = self.prefetch_topic(&q, ctx).await;
+            if !items.is_empty() {
+                self.bus
+                    .publish(MimirEvent::Brain(BrainEvent::ContextItemsSurfaced {
+                        topic: q,
+                        items,
+                    }));
+            }
+        }
+
+        Ok(())
+    }
+
+    pub async fn handle_direct_request(
+        &self,
+        utterance_id: Option<&UtteranceId>,
+        guarded_text: &GuardedText,
+        confidence_pct: u8,
+        ctx: &SituationalContext,
+        now_ms: i64,
+    ) -> Result<()> {
+        // 1. Check fast-path verbal skills first (`"Mimir, show me..."`, `"Mimir, open..."` — `SPEC-10`).
+        if let Some((_skill, _outcome, items)) = self
+            .skill_runner
+            .try_execute_utterance(utterance_id, guarded_text, confidence_pct, now_ms)
+            .await?
+        {
+            if !items.is_empty() {
+                self.bus
+                    .publish(MimirEvent::Brain(BrainEvent::ContextItemsSurfaced {
+                        topic: guarded_text.as_str().to_string(),
+                        items,
+                    }));
+            }
+            return Ok(());
+        }
+
+        // 2. Otherwise dispatch immediately to Tier-2 Deep LLM (`AC-013`).
+        let interaction_id = InteractionId::new();
+        let prompt = {
+            let mut st = self.state.lock().expect("brain lock");
+            let p = build_bounded_ambient_prompt(&st, ctx, &[], self.cfg.max_context_tokens);
+            st.last_prompt_token_estimate = (p.len() / 4).max(1);
+            format!("{p}\n\n[DIRECT_REQUEST] {}", guarded_text.as_str())
+        };
+
+        let req = LlmRequest {
+            tier: LlmTier::DeepAction,
+            system_prompt: "You are Mimir, a concise ambient meeting & desktop assistant. Answer in <= 3 crisp bullets.".to_string(),
+            user_prompt: self.guard.sanitize_outbound(&prompt),
+            expect_json: false,
+            max_output_tokens: 350,
+        };
+        let resp = self.router.complete(&req).await?;
+        self.bus
+            .publish(MimirEvent::Brain(BrainEvent::AssistantResponseComplete {
+                interaction_id,
+                markdown: resp.content,
+                citations: Vec::new(),
+                proposed_actions: Vec::new(),
+            }));
+        Ok(())
+    }
+
+    async fn prefetch_topic(&self, query: &str, ctx: &SituationalContext) -> Vec<ContextItem> {
+        let attendees = ctx
+            .active_meeting
+            .as_ref()
+            .map(|m| m.attendees.clone())
+            .unwrap_or_default();
+        let cq = ContextQuery {
+            query_text: self.guard.sanitize_outbound(query),
+            entities: vec![query.to_string()],
+            attendees,
+            account_profile: None,
+            max_results: 3,
+            mode: RetrievalMode::AmbientPrefetch,
+            recency_days: Some(30),
+        };
+        let mut hits = Vec::new();
+        for conn in &self.connectors {
+            if !conn.is_configured() {
+                continue;
+            }
+            if let Ok(mut res) = conn.search(&cq).await {
+                // Enforce ambient relevance floor >= 0.70 (`SPEC-05` §5).
+                res.retain(|item| item.relevance_score >= 0.70);
+                hits.append(&mut res);
+            }
+        }
+        hits.sort_by(|a, b| {
+            b.relevance_score
+                .partial_cmp(&a.relevance_score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        hits.truncate(3);
+        hits
+    }
+
+    fn enforce_sliding_window_bounds(&self, st: &mut BrainMutableState, now_ms: i64) {
+        let max_utts = self.cfg.max_hot_window_utterances.max(5);
+        while st.hot_window.len() > max_utts {
+            st.hot_window.pop_front();
+        }
+        // Evict utterances older than 120 seconds when window has > 3 entries (`SPEC-04` §4).
+        while st.hot_window.len() > 3 {
+            if let Some(front) = st.hot_window.front() {
+                if now_ms - front.timestamp_ms > 120_000 {
+                    st.hot_window.pop_front();
+                    continue;
+                }
+            }
+            break;
+        }
+        // Enforce strict token ceiling (`AC-014`).
+        let hot_budget = self.cfg.max_context_tokens.saturating_sub(700).max(400);
+        while st
+            .hot_window
+            .iter()
+            .map(|u| u.approx_tokens)
+            .sum::<usize>()
+            > hot_budget
+            && st.hot_window.len() > 1
+        {
+            st.hot_window.pop_front();
+        }
+    }
+}
+
+fn build_bounded_ambient_prompt(
+    st: &BrainMutableState,
+    ctx: &SituationalContext,
+    skills: &[SkillSummary],
+    max_tokens: usize,
+) -> String {
+    let max_chars = max_tokens * 4;
+    let mut out = String::with_capacity(2048);
+    out.push_str(&format!(
+        "[CTX] mode={:?} granola={} prev_topic=\"{}\"\n",
+        ctx.mode, ctx.granola_active, st.adhd_reel.right_now
+    ));
+    if !skills.is_empty() {
+        out.push_str("[SKILLS] ");
+        for s in skills.iter().take(8) {
+            out.push_str(&format!("{}:{}; ", s.id, truncate_words(&s.description, 8)));
+        }
+        out.push('\n');
+    }
+    for u in &st.hot_window {
+        let line = format!("[UTT] {}: {}\n", u.speaker_tag, u.text.as_str());
+        if out.len() + line.len() > max_chars {
+            break;
+        }
+        out.push_str(&line);
+    }
+    out
+}
+
+fn format_context_badge(ctx: &SituationalContext) -> String {
+    match ctx.mode {
+        ContextMode::InMeetingMuted => "Meet · Muted".to_string(),
+        ContextMode::InMeetingUnmuted => "Meet · Live".to_string(),
+        ContextMode::MeetingUpcoming => "Meeting Soon".to_string(),
+        ContextMode::MeetingWrapUp => "Wrap-Up".to_string(),
+        ContextMode::SoloAmbient => "Solo · Ambient".to_string(),
+    }
+}
+
+pub fn enforce_word_cap(s: &str, max_words: usize) -> String {
+    truncate_words(s, max_words)
+}
+
+fn truncate_words(s: &str, max_words: usize) -> String {
+    let words: Vec<&str> = s.split_whitespace().collect();
+    if words.len() <= max_words {
+        words.join(" ")
+    } else {
+        format!("{}…", words[..max_words].join(" "))
+    }
+}
+
+fn extract_capitalized_entities(s: &str) -> Vec<String> {
+    let mut entities = Vec::new();
+    for word in s.split_whitespace() {
+        let clean = word.trim_matches(|c: char| c.is_ascii_punctuation());
+        if clean.len() >= 4
+            && clean
+                .chars()
+                .next()
+                .map(|c| c.is_ascii_uppercase())
+                .unwrap_or(false)
+            && !matches!(
+                clean,
+                "Let's" | "Lets" | "What" | "When" | "Where" | "This" | "That" | "Mimir" | "Yeah"
+            )
+            && !entities.iter().any(|e: &String| e.eq_ignore_ascii_case(clean))
+        {
+            entities.push(clean.to_string());
+        }
+    }
+    entities.truncate(3);
+    entities
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mimir_actions::{PolicyGate, RecordingActionExecutor};
+    use mimir_core::config::ActionsConfig;
+    use mimir_core::MimirStore;
+    use mimir_skills::SkillRegistry;
+
+    fn make_brain() -> (SlidingWindowBrain, Arc<LlmRouter>, Arc<SpeechGuard>) {
+        let bus = EventBus::default();
+        let store = MimirStore::open_in_memory().unwrap();
+        let guard = Arc::new(SpeechGuard::default());
+        let reg = Arc::new(SkillRegistry::new());
+        let gate = Arc::new(PolicyGate::new(
+            ActionsConfig::default(),
+            Arc::new(RecordingActionExecutor::default()),
+            store,
+            bus.clone(),
+        ));
+        let runner = Arc::new(SkillRunner::new(
+            reg,
+            gate,
+            Vec::new(),
+            guard.clone(),
+            bus.clone(),
+        ));
+        let router = Arc::new(LlmRouter::new(
+            Arc::new(LocalHeuristicLlmProvider),
+            Arc::new(LocalHeuristicLlmProvider),
+        ));
+        let brain = SlidingWindowBrain::new(
+            BrainConfig::default(),
+            router.clone(),
+            runner,
+            Vec::new(),
+            guard.clone(),
+            bus,
+        );
+        (brain, router, guard)
+    }
+
+    #[tokio::test]
+    async fn zero_silence_spend_coalescing_bounded_window_and_adhd_reel_ac012_ac013_ac014_ac015() {
+        let (brain, router, guard) = make_brain();
+        let ctx = SituationalContext::default();
+
+        // AC-012: 5 minutes of quiet ticks with no speech -> ZERO LLM calls!
+        for t in (0..300_000).step_by(5_000) {
+            brain.on_quiet_tick(&ctx, &[], t).await.unwrap();
+        }
+        assert_eq!(router.total_calls(), 0);
+
+        // AC-013: 5 short MeetingSpeech utterances within 3 seconds coalesce into 1 ambient call on quiet tick!
+        for i in 0..5 {
+            let txt = guard.sanitize_outbound(&format!("Reviewing Panther Lake milestone {i}"));
+            brain
+                .ingest_utterance(
+                    UtteranceId::new(),
+                    txt,
+                    false,
+                    AddressingClass::MeetingSpeech,
+                    20,
+                    &ctx,
+                    &[],
+                    1_000 + i * 400,
+                )
+                .await
+                .unwrap();
+        }
+        assert_eq!(router.total_calls(), 0); // Still buffered before 4s quiet window!
+        brain.on_quiet_tick(&ctx, &[], 7_500).await.unwrap();
+        assert_eq!(router.total_calls(), 1);
+
+        let reel1 = brain.current_adhd_reel();
+        assert_eq!(reel1.revision, 1);
+        assert!(reel1.right_now.split_whitespace().count() <= 16);
+
+        // AC-015: Anti-flicker hysteresis blocks visual jitter < 8s later, then rolls `right_now` into `where_we_came_from` after 8s!
+        let txt_next = guard.sanitize_outbound("Switching to Q3 OpenShift cluster sizing");
+        brain
+            .ingest_utterance(
+                UtteranceId::new(),
+                txt_next.clone(),
+                false,
+                AddressingClass::MeetingSpeech,
+                20,
+                &ctx,
+                &[],
+                9_000,
+            )
+            .await
+            .unwrap();
+        brain.on_quiet_tick(&ctx, &[], 13_500).await.unwrap(); // Only 6s after 7_500 -> hysteresis holds!
+        assert_eq!(brain.current_adhd_reel().revision, 1);
+
+        brain
+            .ingest_utterance(
+                UtteranceId::new(),
+                txt_next,
+                false,
+                AddressingClass::MeetingSpeech,
+                20,
+                &ctx,
+                &[],
+                14_000,
+            )
+            .await
+            .unwrap();
+        brain.on_quiet_tick(&ctx, &[], 19_000).await.unwrap(); // > 8s elapsed -> transitions cleanly!
+        let reel2 = brain.current_adhd_reel();
+        assert_eq!(reel2.revision, 2);
+        assert_eq!(reel2.where_we_came_from, reel1.right_now);
+        assert!(reel2.right_now.contains("OpenShift"));
+
+        // AC-014: 2-hour simulated meeting (240 utterances) stays strictly <= 2,500 context tokens!
+        for step in 0..240i64 {
+            let t = 30_000 + step * 30_000;
+            let long_utt = guard.sanitize_outbound(
+                "Discussing architecture trade-offs across Apple Silicon, Linux PipeWire, and Android AAudio runtime targets.",
+            );
+            brain
+                .ingest_utterance(
+                    UtteranceId::new(),
+                    long_utt,
+                    false,
+                    AddressingClass::MeetingSpeech,
+                    20,
+                    &ctx,
+                    &[],
+                    t,
+                )
+                .await
+                .unwrap();
+            brain.on_quiet_tick(&ctx, &[], t + 5_000).await.unwrap();
+        }
+        assert!(brain.last_prompt_token_estimate() <= 2_500);
+    }
+}

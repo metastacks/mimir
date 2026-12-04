@@ -1,7 +1,7 @@
 ---
 id: SPEC-01
 title: Audio Capture, VAD & Disk Recording
-status: approved
+status: verified
 phase: mvp
 depends_on:
   - SPEC-00

@@ -1,7 +1,7 @@
 ---
 id: SPEC-08
 title: MVP Roadmap & Acceptance Criteria
-status: approved
+status: verified
 phase: mvp
 depends_on:
   - SPEC-00

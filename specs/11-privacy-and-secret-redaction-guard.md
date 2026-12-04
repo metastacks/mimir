@@ -1,7 +1,7 @@
 ---
 id: SPEC-11
 title: Spoken-Secret, PIN & Credential Redaction Guard
-status: approved
+status: verified
 phase: mvp
 depends_on:
   - SPEC-00

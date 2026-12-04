@@ -1,7 +1,7 @@
 ---
 id: SPEC-07
 title: "UI: Menu Bar, Popover HUD & ADHD Context Reel"
-status: approved
+status: verified
 phase: mvp
 depends_on:
   - SPEC-00
@@ -43,7 +43,7 @@ Design a **calm, ultra-scannable, low-power user interface** centered around a s
 
 | Layer | Crate / Technology | Responsibility |
 |---|---|---|
-| **Menu Bar / System Tray** | `tray-icon` + `muda` | macOS `NSStatusItem` icon rendering, left-click popover toggle, right-click quick native menu (Pause/Resume, Select Mic, Open Settings, Quit), Linux `StatusNotifierItem` support. |
+| **Menu Bar / System Tray** | `dioxus::desktop::trayicon` (`tray-icon` 0.21) + `dioxus::desktop::muda` (`muda` 0.17) + `use_global_shortcut` | macOS `NSStatusItem` 32×32 RGBA state-badged icon rendering, left-click top-right popover toggle, right-click quick native menu (Toggle HUD, Pause/Resume Mic, Mini ADHD Reel, Quit), `Alt+Space` push-to-talk, and Linux `StatusNotifierItem` support. |
 | **Popover Window Behavior (macOS)** | `mimir-platform` (`objc2` thin `NSPanel` shim) | Sets `NSApplicationActivationPolicy::Accessory`, configures floating `NSPanel` with `NonactivatingPanel` mask so pinning during a meeting never steals focus, anchors top-right beneath `tray-icon` rect, supports native frosted glass vibrancy (`NSVisualEffectView`), and works across macOS Spaces / full-screen calls. |
 | **UI Components & Layout** | **Dioxus 0.7+** (`dioxus-desktop` MVP; compatible with `dioxus-native` Blitz & `dioxus-mobile` Android) | Reactive Rust RSX components for transcript stream, context cards, interactive prompt boxes, settings drawer, and the bottom ADHD Context Reel — leveraging your existing Dioxus experience from `billpay`. |
 | **Audio & Event Graphics** | Lightweight inline SVG / Canvas sparkline driven by event-batched telemetry (`<= 15–20 Hz` only while visible) | Smooth real-time microphone RMS waveform bars + subtle VAD pulse + batching activity indicator without spinning a 60–120 fps game loop. |

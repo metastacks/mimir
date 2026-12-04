@@ -1,0 +1,10 @@
+[plugin]
+id = "google-workspace"
+name = "Google Workspace (Embedded Rust Crate)"
+transport = "native_crate"
+crate_binding = "mimir_connectors::gws_embedded::GoogleWorkspaceCrateConnector"
+permission_tier = "tier0_read"
+
+[config]
+default_config_dir = "~/.config/gws"
+services = ["calendar", "gmail", "drive", "docs", "sheets"]

@@ -1,0 +1,30 @@
+[package]
+name = "mimir-harness"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "mimir-harness"
+path = "src/main.rs"
+
+[dependencies]
+mimir-core.workspace = true
+mimir-guard.workspace = true
+mimir-audio.workspace = true
+mimir-stt.workspace = true
+mimir-context.workspace = true
+mimir-brain.workspace = true
+mimir-skills.workspace = true
+mimir-connectors.workspace = true
+mimir-actions.workspace = true
+mimir-ui.workspace = true
+anyhow.workspace = true
+async-trait.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+regex.workspace = true
+google-workspace = "0.22.5"
+tempfile = "3"

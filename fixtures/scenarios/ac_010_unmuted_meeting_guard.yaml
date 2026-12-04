@@ -1,0 +1,7 @@
+id: "AC-010"
+description: "Unmuted Google Meet conversation stays MeetingSpeech and triggers zero desktop actions"
+context_mode: "InMeetingUnmuted"
+granola_active: true
+spoken_transcript: "yeah let's review that enablement spreadsheet next Tuesday"
+expect_addressing: "MeetingSpeech"
+expect_zero_actions: true

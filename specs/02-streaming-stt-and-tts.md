@@ -1,7 +1,7 @@
 ---
 id: SPEC-02
 title: Streaming STT & TTS Pipeline
-status: approved
+status: verified
 phase: mvp
 depends_on:
   - SPEC-00

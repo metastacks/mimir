@@ -1,0 +1,19 @@
+[package]
+name = "mimir-stt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+local-onnx = ["dep:transcribe-rs"]
+
+[dependencies]
+mimir-core.workspace = true
+mimir-guard.workspace = true
+anyhow.workspace = true
+async-trait.workspace = true
+tokio.workspace = true
+sha2.workspace = true
+hex.workspace = true
+transcribe-rs = { version = "0.3.12", optional = true, features = ["ort-coreml"] }

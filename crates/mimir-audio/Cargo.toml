@@ -1,0 +1,21 @@
+[package]
+name = "mimir-audio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+mimir-core.workspace = true
+anyhow.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+chrono.workspace = true
+cpal.workspace = true
+ringbuf.workspace = true
+rubato.workspace = true
+opus.workspace = true
+ogg.workspace = true
+hound.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

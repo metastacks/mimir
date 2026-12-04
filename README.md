@@ -2,8 +2,8 @@
 
 **Mimir** is a lightweight, energy-efficient, always-on ambient audio intelligence and context companion written in Rust. Starting on **macOS (Apple Silicon)** as a background menu bar application — and architected from day one for **Linux** and **Android** portability — Mimir continuously listens to a designated microphone, archives compressed speech to disk, streams local-first transcriptions, understands your live situational context (Google Calendar, Google Meet, Granola, and conference mute state), invokes verbal skills, and quietly surfaces relevant knowledge without getting in your way.
 
-> **Current Phase: Active MVP Implementation (Specs Approved & Synchronized)**  
-> All architecture, toolkit selections (`ADR-001`–`ADR-008`), behavioral contracts, verbal skill/plugin descriptors, post-STT secret guardrails, UI layouts, and verification criteria are maintained in [`specs/`](specs/) and kept continuously synchronized with the codebase.
+> **Current Phase: MVP Implemented & Verified (`AC-001`–`AC-034` Passing)**  
+> Run `cargo run -p mimir-app` to launch the macOS menu bar companion (`cargo run -p mimir-app -- --headless-check` for a quick CLI smoke check) or `cargo run -p mimir-harness` to execute all 5 automated spec, security, DAG, benchmark, and replay verification gates. All specifications under [`specs/`](specs/) remain synchronized as the source of truth.
 
 ---
 
@@ -25,15 +25,15 @@ Machine-readable registry: [`specs/manifest.yaml`](specs/manifest.yaml)
 
 | ID | Specification | Scope | Status |
 |---|---|---|---|
-| `SPEC-00` | [Architecture, Workspace & Toolkit Stack](specs/00-architecture-and-stack.md) | Crate topology, cross-platform strategy, reusable Rust precedents, locked ADRs | `approved` |
-| `SPEC-01` | [Audio Capture, VAD & Disk Recording](specs/01-audio-capture-and-recording.md) | `cpal`, mic pinning, Silero VAD, power budget, Opus archiving, retention | `approved` |
-| `SPEC-02` | [Streaming STT & TTS Pipeline](specs/02-streaming-stt-and-tts.md) | Local Apple Silicon STT (`transcribe-rs` / `sherpa-onnx`), traits, cloud/TTS hooks | `approved` |
-| `SPEC-03` | [Context Awareness, Mute Detection & Addressing](specs/03-context-and-mute-awareness.md) | Google Meet + Calendar + Granola, mute sensing, verbal skill & attention fusion | `approved` |
-| `SPEC-04` | [Sliding-Window Brain & Event Batching](specs/04-sliding-window-brain-and-batching.md) | Dual-horizon memory, event batching, tiered LLM routing, ADHD Reel schema | `approved` |
-| `SPEC-05` | [Context Connectors & Ambient Retrieval](specs/05-connectors-and-ambient-retrieval.md) | In-process `google-workspace` crate, Granola MCP, Obsidian, `slmrs` | `approved` |
-| `SPEC-06` | [Agent Actions, Pop-up Prompts & Safety](specs/06-agent-actions-and-safety.md) | Google Search / URL open, file/Obsidian open, pop-up questions, `PolicyGate` | `approved` |
-| `SPEC-07` | [UI: Menu Bar, Popover HUD & ADHD Context Reel](specs/07-ui-menubar-popover-and-adhd-reel.md) | Dioxus 0.7+ / `tray-icon`, macOS `NSPanel`, live transcript, skill pills, ADHD Reel | `approved` |
-| `SPEC-08` | [MVP Roadmap & Acceptance Criteria](specs/08-mvp-roadmap-and-acceptance.md) | Phased delivery milestones, post-MVP roadmap, Gherkin `AC-001`–`AC-034` | `approved` |
-| `SPEC-09` | [Agentic Harness & Verification Contract](specs/09-agent-harness-and-verification.md) | Spec-driven workflow, deterministic replay fixtures, CI & no-shell gates | `approved` |
-| `SPEC-10` | [Verbal Skills, Specialized Agents & Plugin Descriptors](specs/10-skills-agents-and-plugin-descriptors.md) | `SKILL.md` catalog, `"Mimir, show me..."`, scoped sub-agents, `plugin.toml` | `approved` |
-| `SPEC-11` | [Spoken-Secret, PIN & Credential Redaction Guard](specs/11-privacy-and-secret-redaction-guard.md) | `< 100 µs` post-STT PIN/password/API-key scrubber (`GuardedText`) + `.ogg` scrub | `approved` |
+| `SPEC-00` | [Architecture, Workspace & Toolkit Stack](specs/00-architecture-and-stack.md) | Crate topology, cross-platform strategy, reusable Rust precedents, locked ADRs | `verified` |
+| `SPEC-01` | [Audio Capture, VAD & Disk Recording](specs/01-audio-capture-and-recording.md) | `cpal`, mic pinning, Silero VAD, power budget, Opus archiving, retention | `verified` |
+| `SPEC-02` | [Streaming STT & TTS Pipeline](specs/02-streaming-stt-and-tts.md) | Local Apple Silicon STT (`transcribe-rs` / `sherpa-onnx`), traits, cloud/TTS hooks | `verified` |
+| `SPEC-03` | [Context Awareness, Mute Detection & Addressing](specs/03-context-and-mute-awareness.md) | Google Meet + Calendar + Granola, mute sensing, verbal skill & attention fusion | `verified` |
+| `SPEC-04` | [Sliding-Window Brain & Event Batching](specs/04-sliding-window-brain-and-batching.md) | Dual-horizon memory, event batching, tiered LLM routing, ADHD Reel schema | `verified` |
+| `SPEC-05` | [Context Connectors & Ambient Retrieval](specs/05-connectors-and-ambient-retrieval.md) | In-process `google-workspace` crate, Granola MCP, Obsidian, `slmrs` | `verified` |
+| `SPEC-06` | [Agent Actions, Pop-up Prompts & Safety](specs/06-agent-actions-and-safety.md) | Google Search / URL open, file/Obsidian open, pop-up questions, `PolicyGate` | `verified` |
+| `SPEC-07` | [UI: Menu Bar, Popover HUD & ADHD Context Reel](specs/07-ui-menubar-popover-and-adhd-reel.md) | Dioxus 0.7+ / `tray-icon`, macOS `NSPanel`, live transcript, skill pills, ADHD Reel | `verified` |
+| `SPEC-08` | [MVP Roadmap & Acceptance Criteria](specs/08-mvp-roadmap-and-acceptance.md) | Phased delivery milestones, post-MVP roadmap, Gherkin `AC-001`–`AC-034` | `verified` |
+| `SPEC-09` | [Agentic Harness & Verification Contract](specs/09-agent-harness-and-verification.md) | Spec-driven workflow, deterministic replay fixtures, CI & no-shell gates | `verified` |
+| `SPEC-10` | [Verbal Skills, Specialized Agents & Plugin Descriptors](specs/10-skills-agents-and-plugin-descriptors.md) | `SKILL.md` catalog, `"Mimir, show me..."`, scoped sub-agents, `plugin.toml` | `verified` |
+| `SPEC-11` | [Spoken-Secret, PIN & Credential Redaction Guard](specs/11-privacy-and-secret-redaction-guard.md) | `< 100 µs` post-STT PIN/password/API-key scrubber (`GuardedText`) + `.ogg` scrub | `verified` |

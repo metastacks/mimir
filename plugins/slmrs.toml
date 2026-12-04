@@ -1,0 +1,21 @@
+[plugin]
+id = "slmrs"
+name = "slmrs Persistent Memory"
+transport = "cli_json"
+permission_tier = "tier0_read"
+# Supports both `slmrs mcp` (stdio MCP) and `slmrs recall <query> --limit 5 --json` argv execution.
+
+[mcp]
+protocol = "stdio"
+command = "slmrs"
+args = ["mcp"]
+allowed_tools = ["recall", "search", "list_recent", "fetch"]
+timeout_ms = 3000
+
+[[commands]]
+name = "recall"
+program = "slmrs"
+args = ["recall", "{query}", "--limit", "{limit}", "--json"]
+output_format = "json"
+stderr_policy = "ignore"
+timeout_ms = 3500

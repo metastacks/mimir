@@ -1,7 +1,7 @@
 ---
 id: SPEC-04
 title: Sliding-Window Brain & Event Batching
-status: approved
+status: verified
 phase: mvp
 depends_on:
   - SPEC-02

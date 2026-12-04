@@ -1,7 +1,7 @@
 ---
 id: SPEC-06
 title: Agent Actions, Pop-up Prompts & Safety
-status: approved
+status: verified
 phase: mvp
 depends_on:
   - SPEC-04
@@ -40,7 +40,7 @@ Enable Mimir to move beyond passive transcription and take concrete, helpful des
 | Tier | Capabilities | Execution Rule | MVP Examples |
 |---|---|---|---|
 | **Tier 0: Passive Read & Display** | Connector search, displaying context cards, updating ADHD Context Reel | Automatic (no confirmation needed) | Prefetching Obsidian notes, searching recent Gmail/Sheets, displaying links in popover |
-| **Tier 1: Non-Destructive Local Navigation** | `OpenUrl` (`https://`, `obsidian://`), `OpenFile` (inside allowed directories: Obsidian vaults, `~/Documents`, user-configured paths) | **Auto-execute** when `DirectToMimir` confidence `>= 0.85` AND single unambiguous target (configurable to *"Always Confirm"*).<br/>**Confirm via `AskUser`** when target is ambiguous (multiple matching docs) OR confidence is `0.45..0.85`. | *"Mimir, open the Q3 budget sheet"* → opens single match or pops up picker for 2 matches |
+| **Tier 1: Non-Destructive Local Navigation** | `OpenUrl` (`https://`, `obsidian://`), `OpenFile` (inside allowed directories: Obsidian vaults, `~/Documents`, user-configured paths) | **Auto-execute** when `DirectToMimir` confidence `>= 0.75` AND single unambiguous target (configurable to *"Always Confirm"*).<br/>**Confirm via `AskUser`** when target is ambiguous (multiple matching docs) OR confidence is `0.45..0.75` (`UncertainAsk`). | *"Mimir, open the Q3 budget sheet"* → opens single match or pops up picker for 2 matches |
 | **Tier 2: Interactive Clarification** | `AskUser` pop-up prompt box | Always safe to invoke (rate-limited to max 1 active prompt at a time; auto-dismisses cleanly if ignored for 30 s) | *"Did you want me to open Sarah's email from Tuesday or search Google Docs?"* |
 | **Tier 3: Mutating / External / Shell *(Blocked in MVP)*** | Arbitrary shell execution, file deletion/writes, sending emails/messages, modifying calendar | **Hard-blocked in MVP** (reserved trait boundary for future signed opt-in plugins) | N/A in MVP |
 

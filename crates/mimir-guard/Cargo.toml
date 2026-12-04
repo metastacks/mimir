@@ -1,0 +1,10 @@
+[package]
+name = "mimir-guard"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+mimir-core.workspace = true
+aho-corasick.workspace = true
+regex.workspace = true

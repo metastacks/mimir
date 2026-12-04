@@ -1,0 +1,12 @@
+[plugin]
+id = "granola"
+name = "Granola Official MCP"
+transport = "mcp"
+permission_tier = "tier0_read"
+
+[mcp]
+protocol = "streamable-http"
+endpoint = "https://mcp.granola.ai/mcp"
+auth = "oauth2_keychain"
+allowed_tools = ["search_meetings", "search_transcripts", "get_meetings", "get_meeting_transcript"]
+timeout_ms = 4000

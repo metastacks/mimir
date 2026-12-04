@@ -1,0 +1,20 @@
+[package]
+name = "mimir-brain"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+mimir-core.workspace = true
+mimir-guard.workspace = true
+mimir-skills.workspace = true
+anyhow.workspace = true
+async-trait.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+reqwest.workspace = true
+keyring.workspace = true
+
+[dev-dependencies]
+mimir-actions.workspace = true

@@ -1,7 +1,7 @@
 ---
 id: SPEC-10
 title: Verbal Skills, Specialized Agents & Plugin Descriptors
-status: approved
+status: verified
 phase: mvp
 depends_on:
   - SPEC-00

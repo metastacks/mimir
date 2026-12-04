@@ -1,0 +1,14 @@
+[plugin]
+id = "obsidian"
+name = "Obsidian Vault FTS5 + CLI Descriptor"
+transport = "cli_json"
+permission_tier = "tier0_read"
+# Explicitly avoids obsidian-mcp per user configuration; pairs with built-in SQLite FTS5 watcher.
+
+[[commands]]
+name = "search_notes"
+program = "obsidian-cli"
+args = ["search-content", "{query}"]
+output_format = "lines"
+stderr_policy = "ignore"
+timeout_ms = 2000

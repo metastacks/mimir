@@ -1,0 +1,8 @@
+id: "AC-031"
+description: "Spoken PIN readout is scrubbed by mimir-guard past STT, quarantined from LLMs, and .ogg audio is unlinked"
+context_mode: "SoloAmbient"
+granola_active: false
+spoken_transcript: "Hold on, my PIN is four eight two nine"
+expect_redacted_placeholder: "[REDACTED:PIN]"
+expect_audio_scrubbed: true
+expect_zero_actions: true
