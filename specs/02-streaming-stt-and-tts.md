@@ -62,6 +62,19 @@ flowchart LR
 - **Single-Pass Finalized Inference**: For `whisper-metal`, decoding runs once on the trimmed finalized utterance rather than repeating multi-second GPU beam searches mid-utterance, cutting active GPU energy by ~4–5×.
 - **Automatic Idle Unload**: `SttEngine::unload_if_idle(now_ms, idle_timeout_ms)` automatically drops the loaded `WhisperEngine` and its Metal compute/KV buffers (~330 MB unified memory) after `unload_after_idle_mins` of silence (default: **2 minutes**, configurable in `config.toml`), returning Mimir to its `< 90 MB` idle footprint and `0%` GPU power.
 
+### Local Model Artifact Registry & Bootstrap (`REQ-STT-04`)
+
+`mimir-stt`'s `SttModelRegistry` materializes every local STT model artifact into Mimir's model cache directory (`~/Library/Application Support/Mimir/models/`; XDG equivalent on Linux/Android):
+
+- **`ModelArtifactSpec`**: each artifact declares `id`, `engine_id`, `filename`, `download_url`, `expected_sha256`, `approx_bytes`, and its on-disk `ModelArtifactKind` (`SingleFile` or `TarGzBundle` with required member files). Built-in specs:
+  - `ggml-base.en.bin` (147,964,211 bytes, SHA-256 `a03779c8…c002`) for both the `whisper-metal` and `whisper-cpu` engines, commit-pinned to `ggerganov/whisper.cpp@5359861c` on Hugging Face so the digest can never drift with the moving `main` ref. The two engine specs share one on-disk file (cache dedupes by filename).
+  - `parakeet-tdt-0.6b-v3-int8` (~650 MB unpacked) for the `parakeet-coreml` engine: a `.tar.gz` bundle from `https://blob.handy.computer/parakeet-v3-int8.tar.gz` that extracts (archive root stripped) to the exact layout `transcribe-rs`'s `ParakeetModel::load` requires — `encoder-model.int8.onnx`, `decoder_joint-model.int8.onnx`, `nemo128.onnx`, `vocab.txt`. Upstream publishes no stable digest, so `expected_sha256` is `None` by default (operators mirroring the archive internally can pin one); integrity relies on the size guard, the required-member layout check, and on-load ONNX validation.
+- **Cached lookup**: an artifact already on disk (single file, or a bundle directory with **every** required member present) resolves without any network access; a session memo skips re-hashing artifacts already verified in-process.
+- **SHA-256 verification (streaming, constant memory)**: pinned digests are verified with a 64 KiB-chunk hasher — never loading a 150–650 MB model into RAM. A cached artifact whose digest no longer matches self-heals by re-downloading.
+- **Atomic `.part` downloads**: downloads stream into `<name>.part` and are promoted by rename only after digest + size checks (±4× of `approx_bytes`, rejecting truncated/garbage responses) pass. Bundle archives are extracted into a `<name>.tmp` staging directory (rejecting path-escape entries) before the final atomic rename — a crashed bootstrap never leaves a half-written model behind, and no `.part`/`.tmp` residue survives a failed download.
+- **Pluggable transport**: fetching goes through the `ModelFetcher` trait (production: streaming `reqwest` over rustls; tests: fixture-backed fetchers), so the full download → verify → extract → promote pipeline is verified without network access.
+- **Concurrent bootstrap safety**: in-process downloads serialize on a registry lock with double-checked cache re-validation, so parallel first-run callers never interleave writes into the same `.part` file.
+
 ---
 
 ## 4. Handling Common Local-STT Pitfalls

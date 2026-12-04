@@ -1,6 +1,9 @@
 //! `mimir-stt`: Pluggable local-first Speech-to-Text (`SPEC-02`) and forward-compatible
 //! headphone-gated TTS (`REQ-TTS-01`), strictly piped through `mimir-guard` (`SPEC-11`)
 //! so raw unscreened STT strings NEVER leave this crate (`AC-005`–`AC-007`, `AC-031`–`AC-034`).
+//!
+//! [`SttModelRegistry`] (`REQ-STT-04`) materializes local model artifacts — cached lookup,
+//! streaming SHA-256 verification, and atomic `.part` downloads with self-healing.
 
 use anyhow::{bail, Result};
 use async_trait::async_trait;
@@ -13,6 +16,14 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
+
+pub mod registry;
+pub use registry::{
+    ModelArtifactKind, ModelArtifactSpec, ModelFetcher, ReqwestModelFetcher, SttModelRegistry,
+    PARAKEET_TDT_V3_INT8_APPROX_BYTES, PARAKEET_TDT_V3_INT8_DIR, PARAKEET_TDT_V3_INT8_REQUIRED_FILES,
+    PARAKEET_TDT_V3_INT8_URL, WHISPER_GGML_BASE_EN_BYTES, WHISPER_GGML_BASE_EN_FILENAME,
+    WHISPER_GGML_BASE_EN_SHA256, WHISPER_GGML_BASE_EN_URL,
+};
 
 /// Known Whisper / ASR silence hallucinations filtered before reaching Brain or UI (`AC-006`).
 const HALLUCINATION_PHRASES: &[&str] = &[

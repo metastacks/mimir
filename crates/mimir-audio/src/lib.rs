@@ -1,7 +1,9 @@
 //! `mimir-audio`: Energy-efficient microphone capture (`cpal`), pinned-device
 //! fallback, lock-free SPSC ring buffer (`ringbuf`), resampling (`rubato`),
-//! two-stage VAD with 3s pre-roll, VAD-gated Opus/Ogg disk archiving, and
-//! immediate secret-triggered `.ogg` scrubbing (`SPEC-01`, `SPEC-11`).
+//! two-stage VAD with 3s pre-roll (`SileroHybridVad` with optional verified
+//! Silero VAD v5 INT8 ONNX model + `EnergySpectralVad` fallback), VAD-gated
+//! Opus/Ogg disk archiving, and immediate secret-triggered `.ogg` scrubbing
+//! (`SPEC-01`, `SPEC-11`).
 
 use anyhow::{Context, Result};
 use chrono::{TimeZone, Utc};
@@ -21,6 +23,12 @@ use std::fs::File;
 use std::io::BufWriter;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+pub mod silero;
+pub use silero::{
+    SileroHybridVad, SileroModelStatus, SileroVadConfig, SILERO_VAD_V5_APPROX_BYTES,
+    SILERO_VAD_V5_DOWNLOAD_URL, SILERO_VAD_V5_FILENAME, SILERO_VAD_V5_SHA256,
+};
 
 pub const TARGET_SAMPLE_RATE: u32 = 16_000;
 /// 32 ms frame @ 16 kHz = 512 samples (matches Silero VAD v5 exact chunk size).

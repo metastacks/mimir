@@ -16,6 +16,8 @@ rubato.workspace = true
 opus.workspace = true
 ogg.workspace = true
 hound.workspace = true
+sha2.workspace = true
+hex.workspace = true
 
 [dev-dependencies]
 tempfile = "3"
