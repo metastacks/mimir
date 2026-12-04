@@ -300,11 +300,9 @@ impl ContextEngine {
                     reasons.push("conference_muted_boost".to_string());
                 }
             }
-            ContextMode::InMeetingUnmuted => {
-                if !has_wake {
-                    score -= 0.35;
-                    reasons.push("conference_unmuted_guard".to_string());
-                }
+            ContextMode::InMeetingUnmuted if !has_wake => {
+                score -= 0.35;
+                reasons.push("conference_unmuted_guard".to_string());
             }
             _ => {}
         }

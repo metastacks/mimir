@@ -3,20 +3,28 @@
 //! `AskUser` prompt card, Mini-Mode, Screen-Share Safe Mode, and the pinned
 //! bottom **ADHD Context Reel** (`SPEC-07`, `ADR-001`, `AC-023`–`AC-026`).
 
+#[cfg(feature = "desktop-shell")]
 use dioxus::desktop::tao::dpi::{LogicalPosition, LogicalSize};
+#[cfg(feature = "desktop-shell")]
 use dioxus::desktop::tao::event::{Event, WindowEvent};
+#[cfg(feature = "desktop-shell")]
 use dioxus::desktop::trayicon::menu::{Menu, MenuItem, PredefinedMenuItem};
+#[cfg(feature = "desktop-shell")]
 use dioxus::desktop::trayicon::{init_tray_icon, use_tray_icon, Icon};
+#[cfg(feature = "desktop-shell")]
 use dioxus::desktop::{
     use_global_shortcut, use_muda_event_handler, use_tray_menu_event_handler, use_window,
     use_wry_event_handler, Config, HotKeyState, WindowBuilder, WindowCloseBehaviour,
 };
+#[cfg(feature = "desktop-shell")]
 use dioxus::prelude::*;
 use mimir_core::{
     AdhdContextReel, AudioEvent, BrainEvent, ContextItem, ContextMode, EventBus, GuardEvent,
-    MenuBarState, MimirEvent, MuteState, RedactionKind, SituationalContext,
-    SkillEvent, TranscriptEvent, UiCommand, UserPromptRequest, UtteranceId,
+    MenuBarState, MimirEvent, RedactionKind, SituationalContext, SkillEvent, TranscriptEvent,
+    UiCommand, UserPromptRequest, UtteranceId,
 };
+#[cfg(feature = "desktop-shell")]
+use mimir_core::MuteState;
 use std::collections::VecDeque;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -304,8 +312,8 @@ impl HudStateModel {
     }
 }
 
-/// Renders a crisp 32×32 RGBA tray icon matching each `MenuBarState` (`SPEC-07` §4).
-pub fn build_menubar_rgba_icon(state: MenuBarState) -> Icon {
+/// Renders crisp 32×32 RGBA pixel bytes (`4096` bytes) matching each `MenuBarState` (`SPEC-07` §4).
+pub fn render_menubar_rgba_bytes(state: MenuBarState) -> Vec<u8> {
     let size = 32usize;
     let mut rgba = vec![0u8; size * size * 4];
 
@@ -357,10 +365,29 @@ pub fn build_menubar_rgba_icon(state: MenuBarState) -> Icon {
         }
     }
 
-    Icon::from_rgba(rgba, size as u32, size as u32).expect("valid 32x32 RGBA tray icon")
+    rgba
+}
+
+/// Renders a crisp 32×32 RGBA tray icon matching each `MenuBarState` (`SPEC-07` §4).
+#[cfg(feature = "desktop-shell")]
+pub fn build_menubar_rgba_icon(state: MenuBarState) -> Icon {
+    let rgba = render_menubar_rgba_bytes(state);
+    Icon::from_rgba(rgba, 32, 32).expect("valid 32x32 RGBA tray icon")
+}
+
+/// Headless fallback when built without the `desktop-shell` GUI feature (e.g., Linux CI / WOPR sandboxes).
+#[cfg(not(feature = "desktop-shell"))]
+pub fn launch_menubar_hud(
+    _bus: EventBus,
+    _width: u32,
+    _height: u32,
+    _start_pinned: bool,
+    _available_mics: Vec<String>,
+) {
 }
 
 /// Places the Popover HUD cleanly in the top-right corner of the active monitor.
+#[cfg(feature = "desktop-shell")]
 fn position_hud_top_right(win: &dioxus::desktop::DesktopContext, full_width: u32) {
     if let Some(mon) = win
         .window
@@ -381,6 +408,7 @@ fn position_hud_top_right(win: &dioxus::desktop::DesktopContext, full_width: u32
 }
 
 /// Brings the Popover HUD into view and activates the macOS accessory app for immediate clicks/keys.
+#[cfg(feature = "desktop-shell")]
 fn show_and_activate_hud(win: &dioxus::desktop::DesktopContext, full_width: u32) {
     position_hud_top_right(win, full_width);
     win.window.set_visible(true);
@@ -390,6 +418,7 @@ fn show_and_activate_hud(win: &dioxus::desktop::DesktopContext, full_width: u32)
 
 /// Immediately hides the HUD and tray icon, asks the background coordinator to drop Metal STT,
 /// and guarantees process exit within 100 ms so Mimir cleanly leaves the menu bar / taskbar.
+#[cfg(feature = "desktop-shell")]
 fn trigger_clean_quit(
     win: &dioxus::desktop::DesktopContext,
     tray: &Option<dioxus::desktop::trayicon::TrayIcon>,
@@ -407,6 +436,7 @@ fn trigger_clean_quit(
 }
 
 /// Launches the Dioxus 0.7 macOS Menu Bar + Top-Right Popover HUD (`SPEC-07`).
+#[cfg(feature = "desktop-shell")]
 pub fn launch_menubar_hud(
     bus: EventBus,
     width: u32,
@@ -437,6 +467,7 @@ pub fn launch_menubar_hud(
         .launch(MimirHudApp);
 }
 
+#[cfg(feature = "desktop-shell")]
 #[component]
 fn MimirHudApp() -> Element {
     let (bus, full_width, full_height, start_pinned, available_mics) =
@@ -444,9 +475,11 @@ fn MimirHudApp() -> Element {
     let win = use_window();
 
     let mut hud = use_signal(|| {
-        let mut m = HudStateModel::default();
-        m.visible = start_pinned;
-        m.pinned = start_pinned;
+        let mut m = HudStateModel {
+            visible: start_pinned,
+            pinned: start_pinned,
+            ..Default::default()
+        };
         if let Some(first_mic) = available_mics.first() {
             m.active_mic_name = first_mic.clone();
         }
@@ -1163,7 +1196,7 @@ mod tests {
         assert!(!hud.utterances[0].is_partial);
         assert_eq!(hud.utterances[0].text, "Mimir, show me Dioxus docs.");
 
-        // Verify all 8 menu bar icon states generate valid 32x32 RGBA icons (`AC-023`).
+        // Verify all 8 menu bar icon states generate valid 32x32 RGBA buffers (`AC-023`).
         for state in [
             MenuBarState::IdleListening,
             MenuBarState::ActiveSpeech,
@@ -1174,7 +1207,12 @@ mod tests {
             MenuBarState::PausedPrivacy,
             MenuBarState::MicError,
         ] {
-            let _icon = build_menubar_rgba_icon(state);
+            let bytes = render_menubar_rgba_bytes(state);
+            assert_eq!(bytes.len(), 32 * 32 * 4);
+            #[cfg(feature = "desktop-shell")]
+            {
+                let _icon = build_menubar_rgba_icon(state);
+            }
         }
     }
 }

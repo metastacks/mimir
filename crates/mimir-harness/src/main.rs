@@ -312,8 +312,10 @@ async fn run_single_yaml_scenario(root: &Path, scen_path: &Path) -> Result<()> {
     );
 
     let mut rx = bus.subscribe();
-    let mut hud = HudStateModel::default();
-    hud.visible = true;
+    let mut hud = HudStateModel {
+        visible: true,
+        ..Default::default()
+    };
 
     // Synthesize 1.2s voiced waveform + 0.8s hangover silence to drive `mimir-audio` -> `mimir-stt` -> `mimir-guard` -> `mimir-context` -> `mimir-brain`!
     let mut samples: Vec<f32> = (0..(16_000 * 12 / 10))
@@ -399,21 +401,25 @@ async fn run_single_yaml_scenario(root: &Path, scen_path: &Path) -> Result<()> {
         }
     }
 
-    let executed = exec.executed.lock().expect("lock");
-    if kv.get("expect_zero_actions").map(|s| s == "true").unwrap_or(false) && !executed.is_empty() {
-        bail!("{scen_id}: expected 0 actions, got {:?}", *executed);
-    }
+    {
+        let executed = exec.executed.lock().expect("lock");
+        if kv.get("expect_zero_actions").map(|s| s == "true").unwrap_or(false)
+            && !executed.is_empty()
+        {
+            bail!("{scen_id}: expected 0 actions, got {:?}", *executed);
+        }
 
-    if let Some(exp_url_sub) = kv.get("expect_opened_url_contains") {
-        let matched_url = executed.iter().any(|req| match req {
-            ActionRequest::OpenUrl { url, .. } => url.contains(exp_url_sub),
-            _ => false,
-        });
-        if !matched_url {
-            bail!(
-                "{scen_id}: expected opened URL containing '{exp_url_sub}', got {:?}",
-                *executed
-            );
+        if let Some(exp_url_sub) = kv.get("expect_opened_url_contains") {
+            let matched_url = executed.iter().any(|req| match req {
+                ActionRequest::OpenUrl { url, .. } => url.contains(exp_url_sub),
+                _ => false,
+            });
+            if !matched_url {
+                bail!(
+                    "{scen_id}: expected opened URL containing '{exp_url_sub}', got {:?}",
+                    *executed
+                );
+            }
         }
     }
 

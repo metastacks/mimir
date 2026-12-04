@@ -112,6 +112,8 @@ pub fn validate_descriptor_safety(desc: &PluginDescriptor) -> Result<()> {
 }
 
 /// MCP Streamable HTTP connector (e.g., Granola `https://mcp.granola.ai/mcp`, `SPEC-10`).
+pub type MockMcpSearchFn = Arc<dyn Fn(&str) -> Vec<ContextItem> + Send + Sync>;
+
 pub struct McpStreamableHttpConnector {
     id: String,
     source: ContextSource,
@@ -119,7 +121,7 @@ pub struct McpStreamableHttpConnector {
     timeout: Duration,
     client: reqwest::Client,
     guard: Arc<SpeechGuard>,
-    mock_handler: Option<Arc<dyn Fn(&str) -> Vec<ContextItem> + Send + Sync>>,
+    mock_handler: Option<MockMcpSearchFn>,
 }
 
 impl McpStreamableHttpConnector {
@@ -151,10 +153,7 @@ impl McpStreamableHttpConnector {
         })
     }
 
-    pub fn with_mock_handler(
-        mut self,
-        handler: Arc<dyn Fn(&str) -> Vec<ContextItem> + Send + Sync>,
-    ) -> Self {
+    pub fn with_mock_handler(mut self, handler: MockMcpSearchFn) -> Self {
         self.mock_handler = Some(handler);
         self
     }

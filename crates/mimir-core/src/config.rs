@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 ///
 /// Invariant: ZERO API keys, OAuth tokens, or passwords are stored in `MimirConfig`.
 /// Secrets live exclusively in OS Keychain / encrypted `gws` keyring stores.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MimirConfig {
     pub audio: AudioConfig,
@@ -99,20 +99,6 @@ pub struct UiConfig {
     pub start_pinned: bool,
     pub screen_share_safe: bool,
     pub meet_extension_ws_port: u16,
-}
-
-impl Default for MimirConfig {
-    fn default() -> Self {
-        Self {
-            audio: AudioConfig::default(),
-            stt: SttConfig::default(),
-            guard: GuardConfig::default(),
-            brain: BrainConfig::default(),
-            connectors: ConnectorsConfig::default(),
-            actions: ActionsConfig::default(),
-            ui: UiConfig::default(),
-        }
-    }
 }
 
 impl Default for AudioConfig {

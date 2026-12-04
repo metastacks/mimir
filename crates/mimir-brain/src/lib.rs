@@ -305,6 +305,7 @@ impl SlidingWindowBrain {
 
     /// Ingests a finalized guarded utterance, immediately routing `DirectToMimir` (`0 ms` delay)
     /// or accumulating ambient speech in the event-driven batcher (`AC-012`, `AC-013`).
+    #[allow(clippy::too_many_arguments)]
     pub async fn ingest_utterance(
         &self,
         utterance_id: UtteranceId,

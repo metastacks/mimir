@@ -575,7 +575,7 @@ fn extract_trigger_query(text: &str, patterns: &[String]) -> Option<String> {
         if !prefix.is_empty() && lower.starts_with(prefix) {
             let raw_tail = text[prefix.len()..]
                 .trim()
-                .trim_end_matches(|c: char| matches!(c, '.' | '?' | '!'));
+                .trim_end_matches(['.', '?', '!']);
             if !raw_tail.is_empty() {
                 return Some(raw_tail.to_string());
             }
@@ -652,18 +652,19 @@ mod tests {
 
         assert_eq!(res.0.summary.id, "show-me-web-search");
         assert_eq!(reg.hydration_count(), 1); // Hydrated ONLY the 1 matched skill!
-        let executed = exec.executed.lock().unwrap();
-        assert_eq!(executed.len(), 1);
-        match &executed[0] {
-            ActionRequest::OpenUrl { url, .. } => {
-                assert_eq!(
-                    url,
-                    "https://www.google.com/search?q=Rust%20Dioxus%20Blitz%20benchmarks"
-                );
+        {
+            let executed = exec.executed.lock().unwrap();
+            assert_eq!(executed.len(), 1);
+            match &executed[0] {
+                ActionRequest::OpenUrl { url, .. } => {
+                    assert_eq!(
+                        url,
+                        "https://www.google.com/search?q=Rust%20Dioxus%20Blitz%20benchmarks"
+                    );
+                }
+                other => panic!("expected OpenUrl, got {other:?}"),
             }
-            other => panic!("expected OpenUrl, got {other:?}"),
         }
-        drop(executed);
 
         // Real-world Whisper phonetic transcriptions ("Minmir, ...", "and Mira, can you search for ...")
         let spoken_phonetic =

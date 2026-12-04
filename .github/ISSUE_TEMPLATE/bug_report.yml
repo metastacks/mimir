@@ -1,0 +1,21 @@
+name: Bug Report
+description: Report a bug or regression in Mimir (ready for WOPR OpenShell triage/fix)
+labels: ["bug", "state:triage-needed"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary & Observed Behavior
+      placeholder: What happened vs. what you expected?
+    validations:
+      required: true
+  - type: input
+    id: crate_or_spec
+    attributes:
+      label: Affected Crate(s) or Spec ID (optional)
+      placeholder: e.g. mimir-audio, mimir-ui, SPEC-02
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction Steps / Logs
+      placeholder: Steps, spoken phrase, or log snippet

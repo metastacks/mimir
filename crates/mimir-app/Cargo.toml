@@ -18,7 +18,6 @@ mimir-skills.workspace = true
 mimir-connectors.workspace = true
 mimir-actions.workspace = true
 mimir-platform.workspace = true
-mimir-ui.workspace = true
 anyhow.workspace = true
 tokio.workspace = true
 tracing.workspace = true
@@ -27,6 +26,8 @@ ringbuf.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 mimir-stt = { path = "../mimir-stt", features = ["whisper-metal"] }
+mimir-ui = { path = "../mimir-ui", features = ["desktop-shell"] }
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 mimir-stt = { path = "../mimir-stt", features = ["whisper-cpu"] }
+mimir-ui = { path = "../mimir-ui" }

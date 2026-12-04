@@ -546,7 +546,7 @@ pub struct StreamingResampler {
 impl StreamingResampler {
     pub fn new(source_rate: u32) -> Result<Self> {
         let is_exact_int_factor = source_rate >= TARGET_SAMPLE_RATE
-            && source_rate % TARGET_SAMPLE_RATE == 0;
+            && source_rate.is_multiple_of(TARGET_SAMPLE_RATE);
         let fft = if source_rate == TARGET_SAMPLE_RATE || is_exact_int_factor {
             None
         } else {
@@ -580,7 +580,7 @@ impl StreamingResampler {
             out.extend_from_slice(input);
             return Ok(());
         }
-        if self.source_rate > TARGET_SAMPLE_RATE && self.source_rate % TARGET_SAMPLE_RATE == 0 {
+        if self.source_rate > TARGET_SAMPLE_RATE && self.source_rate.is_multiple_of(TARGET_SAMPLE_RATE) {
             let factor = (self.source_rate / TARGET_SAMPLE_RATE) as usize;
             self.decim_rem.extend_from_slice(input);
             let usable = (self.decim_rem.len() / factor) * factor;
