@@ -287,8 +287,7 @@ async fn mcp_streamable_http_rehandshakes_on_expired_session() {
     assert_eq!(initialize_count, 2, "connector must re-handshake after session expiry");
     let final_tools = requests
         .iter()
-        .filter(|r| r.body.contains("\"method\":\"tools/call\""))
-        .last()
+        .rfind(|r| r.body.contains("\"method\":\"tools/call\""))
         .expect("tools/call must have been sent");
     assert_eq!(final_tools.header("mcp-session-id"), Some("sess-gen-2"));
 }

@@ -259,13 +259,13 @@ async fn read_response_body(resp: reqwest::Response) -> Result<Vec<u8>> {
 fn bounded_oauth_error_detail(raw: &[u8]) -> String {
     serde_json::from_slice::<serde_json::Value>(raw)
         .ok()
-        .and_then(|v| {
+        .map(|v| {
             let err = v["error"].as_str().unwrap_or("unknown_error");
             let desc = v["error_description"].as_str().unwrap_or("");
             if desc.is_empty() {
-                Some(err.to_string())
+                err.to_string()
             } else {
-                Some(format!("{err}: {desc}"))
+                format!("{err}: {desc}")
             }
         })
         .unwrap_or_else(|| {
