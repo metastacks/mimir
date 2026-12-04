@@ -7,6 +7,7 @@ mimir:
   permission_tier: tier1_local_open
   voice_triggers:
     - "show me {query}"
+    - "search for {query}"
     - "look up {query}"
     - "google {query}"
     - "search google for {query}"

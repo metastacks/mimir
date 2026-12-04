@@ -419,12 +419,13 @@ fn MimirHudApp() -> Element {
             let toggle_item = MenuItem::with_id("toggle_hud", "Toggle Mimir HUD", true, None);
             let pause_item = MenuItem::with_id("toggle_pause", "Pause / Resume Mic", true, None);
             let mini_item = MenuItem::with_id("toggle_mini", "Toggle Mini ADHD Reel", true, None);
+            let quit_item = MenuItem::with_id("quit_mimir", "Quit Mimir", true, None);
             let _ = menu.append_items(&[
                 &toggle_item,
                 &pause_item,
                 &mini_item,
                 &PredefinedMenuItem::separator(),
-                &PredefinedMenuItem::quit(Some("Quit Mimir")),
+                &quit_item,
             ]);
             init_tray_icon(menu, Some(build_menubar_rgba_icon(initial_state)));
         }
@@ -497,6 +498,10 @@ fn MimirHudApp() -> Element {
                     open: true,
                     mini_mode: next_mini,
                 }));
+            }
+            "quit_mimir" => {
+                win.window.set_visible(false);
+                bus.publish(MimirEvent::Ui(UiCommand::QuitApp));
             }
             _ => {}
         }

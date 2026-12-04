@@ -87,7 +87,7 @@ Mimir computes a transparent `addressing_score ∈ [0.0, 1.0]` for every finaliz
 | Signal | Weight / Rule | Rationale |
 |---|---|---|
 | **1. Explicit Hotkey / UI Push-to-Talk** | Override → `1.0` (`DirectToMimir`) | 100% deterministic user intent. |
-| **2. Wake Phrase + Verbal Skill Trigger (`"Mimir, show me..."`)** | `+0.75` wake phrase (`+0.20` bonus if followed by a registered `voice_trigger` pattern from `SPEC-10`, e.g., `"show me {query}"`) | Natural explicit invocation of Mimir and recognized skills anywhere, muted or not. |
+| **2. Wake Phrase + Verbal Skill Trigger (`"Mimir, show me..."`)** | `+0.75` wake phrase (including Whisper phonetic homophones: *Mimir / Minmir / Memir / Mamira / Mira / Mirror*, plus stripping polite fillers like *"can you please..."* and `+0.20` bonus when followed by a registered `voice_trigger` from `SPEC-10`, e.g., `"show me {query}"`, `"search for {query}"`) | Natural explicit invocation of Mimir and recognized skills anywhere, muted or not. |
 | **3. Conference Mute State (`InMeetingMuted`)** | `+0.40` (when `mute_confidence == High`)<br/>`-0.35` penalty when `InMeetingUnmuted` (unless wake phrase or hotkey present) | Speaking clearly while *muted* in an active Google Meet call is a strong side-channel signal; speaking while *unmuted* is almost always addressed to meeting participants. |
 | **4. Pragmatic / Skill Intent (Fast Classifier)** | `+0.00` to `+0.45` | Detects 2nd-person assistant or skill phrasing (*"show me..."*, *"pull up..."*, *"find that sheet..."*, *"check my email from..."*) vs. conversational meeting dialogue (*"yeah sounds good, let's ship Tuesday"*). |
 

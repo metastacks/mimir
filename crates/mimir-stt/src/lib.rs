@@ -552,6 +552,18 @@ pub mod whisper_local {
                 .remove(utterance_id.as_str());
 
             let t0 = std::time::Instant::now();
+            // Trim excess leading dead-air from the 3s pre-roll buffer down to ~350ms before speech
+            // so Whisper beam search stays crisp and never hits single-timestamp chunk skips.
+            let first_voiced = full_pcm_16k
+                .chunks(512)
+                .position(|fr| {
+                    let rms = (fr.iter().map(|s| s * s).sum::<f32>() / fr.len().max(1) as f32).sqrt();
+                    rms >= 0.008
+                })
+                .map(|idx| (idx * 512).saturating_sub(5_600))
+                .unwrap_or(0);
+            let trimmed = &full_pcm_16k[first_voiced..];
+
             let prompt = (!hint_vocab.is_empty()).then(|| hint_vocab.join(", "));
             let params = WhisperInferenceParams {
                 language: Some("en".to_string()),
@@ -560,7 +572,7 @@ pub mod whisper_local {
             };
             let mut guard = self.engine.lock().expect("whisper mutex");
             let res = guard
-                .transcribe_with(full_pcm_16k, &params)
+                .transcribe_with(trimmed, &params)
                 .map_err(|e| anyhow::anyhow!("Whisper finalize error: {e}"))?;
 
             Ok(RawSttOutput {

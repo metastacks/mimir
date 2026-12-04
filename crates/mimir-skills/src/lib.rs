@@ -60,6 +60,7 @@ impl SkillRegistry {
                     description: "Opens local browser to Google Search results when asked 'show me', 'look up', or 'google' a topic.".to_string(),
                     voice_triggers: vec![
                         "show me {query}".to_string(),
+                        "search for {query}".to_string(),
                         "look up {query}".to_string(),
                         "google {query}".to_string(),
                         "search google for {query}".to_string(),
@@ -513,15 +514,53 @@ impl SkillRunner {
 }
 
 fn strip_wake_prefix(s: &str) -> &str {
-    let trimmed = s.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    for wake in ["hey mimir", "ok mimir", "okay mimir", "mimir", "meemir"] {
-        if lower.starts_with(wake) {
-            let rest = &trimmed[wake.len()..];
-            return rest.trim_start_matches(|c: char| c.is_ascii_punctuation() || c.is_whitespace());
+    let mut cur = s
+        .trim()
+        .trim_start_matches(|c: char| c.is_ascii_punctuation() || c.is_whitespace());
+    let lower = cur.to_ascii_lowercase();
+    for wake in [
+        "hey mimir",
+        "ok mimir",
+        "okay mimir",
+        "and mimir",
+        "and mira",
+        "hey mira",
+        "mimir",
+        "minmir",
+        "memir",
+        "meemir",
+        "mamira",
+        "mamiira",
+        "mimer",
+        "mira",
+        "mirror",
+    ] {
+        if let Some(after) = lower.strip_prefix(wake) {
+            if after.is_empty()
+                || after.starts_with(|c: char| c.is_whitespace() || c.is_ascii_punctuation())
+            {
+                let rest = &cur[wake.len()..];
+                cur = rest.trim_start_matches(|c: char| c.is_ascii_punctuation() || c.is_whitespace());
+                break;
+            }
         }
     }
-    trimmed
+    let lower_post = cur.to_ascii_lowercase();
+    for filler in [
+        "can you please ",
+        "could you please ",
+        "would you please ",
+        "can you ",
+        "could you ",
+        "would you ",
+        "please ",
+    ] {
+        if lower_post.starts_with(filler) {
+            cur = cur[filler.len()..].trim_start();
+            break;
+        }
+    }
+    cur
 }
 
 fn extract_trigger_query(text: &str, patterns: &[String]) -> Option<String> {
@@ -624,5 +663,16 @@ mod tests {
             }
             other => panic!("expected OpenUrl, got {other:?}"),
         }
+        drop(executed);
+
+        // Real-world Whisper phonetic transcriptions ("Minmir, ...", "and Mira, can you search for ...")
+        let spoken_phonetic =
+            guard.sanitize_outbound("and Mira, can you search for Wichita, Kansas?");
+        let res2 = runner
+            .try_execute_utterance(Some(&utt_id), &spoken_phonetic, 95, 6_000)
+            .await
+            .unwrap()
+            .expect("phonetic wake + polite search matched");
+        assert_eq!(res2.0.summary.id, "show-me-web-search");
     }
 }

@@ -10,10 +10,37 @@ use mimir_core::{
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
-const WAKE_PREFIXES: &[&str] = &["hey mimir", "ok mimir", "okay mimir", "mimir", "meemir"];
+const WAKE_PREFIXES: &[&str] = &[
+    "hey mimir",
+    "ok mimir",
+    "okay mimir",
+    "and mimir",
+    "and mira",
+    "hey mira",
+    "mimir",
+    "minmir",
+    "memir",
+    "meemir",
+    "mamira",
+    "mamiira",
+    "mimer",
+    "mira",
+    "mirror",
+];
+
+const POLITE_FILLERS: &[&str] = &[
+    "can you please ",
+    "could you please ",
+    "would you please ",
+    "can you ",
+    "could you ",
+    "would you ",
+    "please ",
+];
 
 const IMPERATIVE_PREFIXES: &[&str] = &[
     "show me ",
+    "search for ",
     "pull up ",
     "bring up ",
     "open ",
@@ -25,6 +52,7 @@ const IMPERATIVE_PREFIXES: &[&str] = &[
     "what context ",
     "catch me up ",
     "what did ",
+    "what else can you ",
 ];
 
 pub struct ContextEngine {
@@ -230,15 +258,27 @@ impl ContextEngine {
             .trim_start_matches(|c: char| c.is_ascii_punctuation())
             .to_ascii_lowercase();
 
-        // 2. Wake phrase check (`"Mimir, ..."`).
+        // 2. Wake phrase check (`"Mimir, ..."` + Whisper phonetic variants like `"Minmir"`, `"Mira"`).
         let mut post_wake = clean.as_str();
         let mut has_wake = false;
         for wake in WAKE_PREFIXES {
             if let Some(rest) = clean.strip_prefix(wake) {
-                has_wake = true;
-                post_wake = rest.trim_start_matches(|c: char| c.is_ascii_punctuation() || c.is_whitespace());
-                score += 0.78;
-                reasons.push(format!("wake_phrase:{wake}"));
+                if rest.is_empty()
+                    || rest.starts_with(|c: char| c.is_whitespace() || c.is_ascii_punctuation())
+                {
+                    has_wake = true;
+                    post_wake =
+                        rest.trim_start_matches(|c: char| c.is_ascii_punctuation() || c.is_whitespace());
+                    score += 0.78;
+                    reasons.push(format!("wake_phrase:{wake}"));
+                    break;
+                }
+            }
+        }
+        // Strip polite conversational fillers (`"can you ..."`, `"please ..."`).
+        for filler in POLITE_FILLERS {
+            if let Some(rest) = post_wake.strip_prefix(filler) {
+                post_wake = rest.trim_start();
                 break;
             }
         }

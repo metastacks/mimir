@@ -459,6 +459,7 @@ pub enum UiCommand {
     SimulateSpokenUtterance {
         raw_speech: String,
     },
+    QuitApp,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

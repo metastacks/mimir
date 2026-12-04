@@ -122,7 +122,7 @@ impl Default for AudioConfig {
             fallback_device_uids: Vec::new(),
             recording_mode: RecordingMode::VadGatedOpus,
             pre_roll_ms: 3_000,
-            hangover_silence_ms: 650,
+            hangover_silence_ms: 600,
             max_utterance_ms: 30_000,
             speech_start_threshold: 0.55,
             speech_end_threshold: 0.35,

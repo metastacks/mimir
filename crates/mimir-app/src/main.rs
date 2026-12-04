@@ -364,6 +364,13 @@ fn main() -> Result<()> {
                                 .await;
                         }
                         MimirEvent::Ui(cmd) => match cmd {
+                            UiCommand::QuitApp => {
+                                // Release Apple Metal Whisper residency sets cleanly before process exit
+                                // so C++ global ggml_metal_device destructor never hits GGML_ASSERT.
+                                stt_sim.swap_engine(Arc::new(DeterministicLocalSttEngine::new("shutdown")));
+                                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                                std::process::exit(0);
+                            }
                             UiCommand::TriggerPushToTalk => {
                                 ctx_loop.arm_push_to_talk_hotkey();
                             }
