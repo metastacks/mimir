@@ -63,7 +63,7 @@ specs:
     phase: "mvp"
     depends_on: []
     crates: ["mimir-core", "mimir-app"]
-    requirements: ["REQ-ARCH-01", "REQ-ARCH-02", "REQ-ARCH-03", "REQ-ARCH-04"]
+    requirements: ["REQ-ARCH-01", "REQ-ARCH-02", "REQ-ARCH-03", "REQ-ARCH-04", "REQ-ARCH-05"]
 
   - id: "SPEC-01"
     file: "specs/01-audio-capture-and-recording.md"
@@ -73,7 +73,7 @@ specs:
     depends_on: ["SPEC-00"]
     crates: ["mimir-audio"]
     requirements: ["REQ-AUD-01", "REQ-AUD-02", "REQ-AUD-03", "REQ-AUD-04", "REQ-AUD-05"]
-    acceptance_criteria: ["AC-001", "AC-002", "AC-003", "AC-004"]
+    acceptance_criteria: ["AC-001", "AC-002", "AC-003", "AC-004", "AC-035"]
 
   - id: "SPEC-11"
     file: "specs/11-privacy-and-secret-redaction-guard.md"
@@ -93,7 +93,7 @@ specs:
     depends_on: ["SPEC-00", "SPEC-01"]
     crates: ["mimir-stt"]
     requirements: ["REQ-STT-01", "REQ-STT-02", "REQ-STT-03", "REQ-STT-04", "REQ-TTS-01"]
-    acceptance_criteria: ["AC-005", "AC-006", "AC-007"]
+    acceptance_criteria: ["AC-005", "AC-006", "AC-007", "AC-035"]
 
   - id: "SPEC-03"
     file: "specs/03-context-and-mute-awareness.md"
@@ -102,8 +102,8 @@ specs:
     phase: "mvp"
     depends_on: ["SPEC-00", "SPEC-02", "SPEC-11"]
     crates: ["mimir-context", "mimir-platform"]
-    requirements: ["REQ-CTX-01", "REQ-CTX-02", "REQ-CTX-03", "REQ-CTX-04", "REQ-CTX-05"]
-    acceptance_criteria: ["AC-008", "AC-009", "AC-010", "AC-011"]
+    requirements: ["REQ-CTX-01", "REQ-CTX-02", "REQ-CTX-03", "REQ-CTX-04", "REQ-CTX-05", "REQ-CTX-06"]
+    acceptance_criteria: ["AC-008", "AC-009", "AC-010", "AC-011", "AC-036"]
 
   - id: "SPEC-04"
     file: "specs/04-sliding-window-brain-and-batching.md"
@@ -112,8 +112,8 @@ specs:
     phase: "mvp"
     depends_on: ["SPEC-02", "SPEC-03", "SPEC-11"]
     crates: ["mimir-brain"]
-    requirements: ["REQ-BRN-01", "REQ-BRN-02", "REQ-BRN-03", "REQ-BRN-04", "REQ-BRN-05"]
-    acceptance_criteria: ["AC-012", "AC-013", "AC-014", "AC-015"]
+    requirements: ["REQ-BRN-01", "REQ-BRN-02", "REQ-BRN-03", "REQ-BRN-04", "REQ-BRN-05", "REQ-BRN-06", "REQ-BRN-07"]
+    acceptance_criteria: ["AC-012", "AC-013", "AC-014", "AC-015", "AC-037"]
 
   - id: "SPEC-05"
     file: "specs/05-connectors-and-ambient-retrieval.md"
@@ -122,8 +122,8 @@ specs:
     phase: "mvp"
     depends_on: ["SPEC-00", "SPEC-04"]
     crates: ["mimir-connectors"]
-    requirements: ["REQ-CON-01", "REQ-CON-02", "REQ-CON-03", "REQ-CON-04", "REQ-CON-05"]
-    acceptance_criteria: ["AC-016", "AC-017", "AC-018", "AC-019"]
+    requirements: ["REQ-CON-01", "REQ-CON-02", "REQ-CON-03", "REQ-CON-04", "REQ-CON-05", "REQ-CON-06", "REQ-CON-07"]
+    acceptance_criteria: ["AC-016", "AC-017", "AC-018", "AC-019", "AC-036"]
 
   - id: "SPEC-06"
     file: "specs/06-agent-actions-and-safety.md"
@@ -141,9 +141,9 @@ specs:
     status: "verified"
     phase: "mvp"
     depends_on: ["SPEC-00", "SPEC-04", "SPEC-06", "SPEC-10"]
-    crates: ["mimir-ui", "mimir-app"]
-    requirements: ["REQ-UI-01", "REQ-UI-02", "REQ-UI-03", "REQ-UI-04", "REQ-UI-05", "REQ-UI-06"]
-    acceptance_criteria: ["AC-023", "AC-024", "AC-025", "AC-026"]
+    crates: ["mimir-ui", "mimir-platform", "mimir-app"]
+    requirements: ["REQ-UI-01", "REQ-UI-02", "REQ-UI-03", "REQ-UI-04", "REQ-UI-05", "REQ-UI-06", "REQ-UI-07", "REQ-UI-08"]
+    acceptance_criteria: ["AC-023", "AC-024", "AC-025", "AC-026", "AC-038"]
 
   - id: "SPEC-10"
     file: "specs/10-skills-agents-and-plugin-descriptors.md"
@@ -152,8 +152,8 @@ specs:
     phase: "mvp"
     depends_on: ["SPEC-00", "SPEC-04", "SPEC-05", "SPEC-06"]
     crates: ["mimir-skills", "mimir-connectors"]
-    requirements: ["REQ-SKL-01", "REQ-SKL-02", "REQ-SKL-03", "REQ-SKL-04", "REQ-SKL-05"]
-    acceptance_criteria: ["AC-027", "AC-028", "AC-029", "AC-030"]
+    requirements: ["REQ-SKL-01", "REQ-SKL-02", "REQ-SKL-03", "REQ-SKL-04", "REQ-SKL-05", "REQ-SKL-06", "REQ-SKL-07"]
+    acceptance_criteria: ["AC-027", "AC-028", "AC-029", "AC-030", "AC-039"]
 
   - id: "SPEC-08"
     file: "specs/08-mvp-roadmap-and-acceptance.md"

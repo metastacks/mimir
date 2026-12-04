@@ -28,6 +28,7 @@ Mimir is designed to run silently all day on a **MacBook Pro (Apple Silicon)** w
 - `REQ-ARCH-02`: The UI layer MUST communicate with the backend exclusively through a typed command/event bus (`UiCommand` → Core, Core → `UiEvent` / `UiSnapshot`), enabling the popover UI, future Android UI, headless CLI, and automated harness to share identical semantics.
 - `REQ-ARCH-03`: The core runtime MUST be operable headlessly (without a window system or microphone hardware) for deterministic replay testing and agentic harness verification.
 - `REQ-ARCH-04`: Local persistence MUST use an embedded, zero-daemon database (SQLite via `rusqlite` / `sqlx` with WAL mode and FTS5) plus local compressed audio files on disk.
+- `REQ-ARCH-05`: Native desktop GUI toolkits (`dioxus-desktop`, `tray-icon`, `muda`) MUST be feature-gated behind `mimir-ui/desktop-shell` (enabled automatically on `target_os = "macos"` by `mimir-app`) so the full workspace compiles and runs headlessly in Linux CI and WOPR OpenShell sandboxes without GTK/WebKit display dependencies, while shipping a Developer ID signed `Mimir.app` bundle (`macos/Makefile`, `macos/scripts/build-app.sh`) on macOS Apple Silicon.
 
 ---
 
@@ -72,21 +73,25 @@ The repository will be organized as a Cargo workspace with strict unidirectional
 ```text
 mimir/
 ├── specs/                        # Authoritative specs & manifest.yaml (agent-harness source of truth)
-├── fixtures/                     # Deterministic audio clips & mock event streams for replay testing
+├── fixtures/                     # Deterministic audio clips & 5 YAML scenario replays
+├── skills/                       # Bundled SKILL.md definitions (show-me-web-search, remember-note, etc.)
+├── plugins/                      # Declarative plugin.toml descriptors (Granola, Obsidian, slmrs)
+├── scripts/                      # Canonical cross-platform gate (`wopr-verify.sh`)
+├── macos/                        # Native Apple Silicon Mimir.app bundler, icon pipeline & Developer ID signing
 └── crates/
-    ├── mimir-core/               # Shared domain types, EventBus, config, SQLite schema, traits
-    ├── mimir-audio/              # cpal capture, device pinning, ring buffer, Silero VAD, Opus archiver
+    ├── mimir-core/               # Shared domain types, EventBus, config, SQLite schema (incl. episodes), traits
+    ├── mimir-audio/              # cpal capture, StreamingResampler, SileroHybridVad, Opus archiver
     ├── mimir-guard/              # <100µs post-STT password/PIN/API-key scrubber producing GuardedText
-    ├── mimir-stt/                # SttEngine & TtsEngine traits, transcribe-rs / sherpa-onnx / cloud adapters
-    ├── mimir-context/            # Meeting state machine, mute-signal fusion, direct-address scorer
-    ├── mimir-brain/              # Sliding-window state, event batcher, LLM router, ADHD Reel synthesizer
-    ├── mimir-skills/             # Claude-style SKILL.md registry, verbal skill matcher, scoped sub-agents
-    ├── mimir-connectors/         # Plugin descriptors + embedded google-workspace crate, rmcp MCP, CLI-JSON
+    ├── mimir-stt/                # SttEngine & SttModelRegistry, lazy Whisper Metal unload, Parakeet TDT v3
+    ├── mimir-context/            # Meeting state machine, CalendarMeetingWindow probe, mute & addressing fusion
+    ├── mimir-brain/              # Sliding-window state, Gemini/Ollama JSON providers, fallback router, episodes
+    ├── mimir-skills/             # Claude-style SKILL.md registry, parallel scout fan-out, guarded remember-note
+    ├── mimir-connectors/         # Live in-proc GWS OAuth2/Calendar/Drive/Gmail + MCP Streamable HTTP/SSE + FTS5
     ├── mimir-actions/            # Permissioned action runner: open browser/search, open file, prompt box
-    ├── mimir-platform/           # OS adapters: macos (AppKit/NSPanel/AX/AppleScript), linux, android, mock
-    ├── mimir-ui/                 # Menu bar icon (tray-icon/muda) + Popover HUD + ADHD Context Reel
-    ├── mimir-app/                # Thin binary wiring workspace crates + logging + launchd lifecycle
-    └── mimir-harness/            # Headless replay runner, spec invariant checks, energy/latency benchmarks
+    ├── mimir-platform/           # OS adapters: macos (NSPanel, sleep/wake & CoreAudio hot-plug, LaunchAgent)
+    ├── mimir-ui/                 # HudStateModel (portable) + desktop-shell feature (Dioxus HUD + tray-icon/muda)
+    ├── mimir-app/                # Thin binary wiring workspace crates + --headless-check / --background / login item
+    └── mimir-harness/            # 5-gate spec traceability, DAG, scenario replay, security & perf verifier
 ```
 
 ### Boundary Invariants (Enforced by Harness)

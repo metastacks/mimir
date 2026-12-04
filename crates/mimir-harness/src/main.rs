@@ -1,5 +1,5 @@
 //! `mimir-harness`: Automated spec-driven verification & deterministic scenario
-//! replay runner enforcing Gates 1–5 across `SPEC-00`–`SPEC-11` (`AC-001`–`AC-034`).
+//! replay runner enforcing Gates 1–5 across `SPEC-00`–`SPEC-11` (`AC-001`–`AC-039`).
 
 use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
@@ -71,7 +71,7 @@ async fn main() -> Result<()> {
     gate_4_static_security_and_guarded_text_scan(&repo_root)?;
     gate_5_performance_budgets().await?;
 
-    println!("\nALL 5 HARNESS GATES PASSED (SPEC-00..SPEC-11, AC-001..AC-034 VERIFIED).");
+    println!("\nALL 5 HARNESS GATES PASSED (SPEC-00..SPEC-11, AC-001..AC-039 VERIFIED).");
     Ok(())
 }
 
@@ -89,8 +89,10 @@ fn find_repo_root() -> Result<PathBuf> {
     Ok(root)
 }
 
-/// Gate 1: Verify `specs/manifest.yaml` -> spec files -> `REQ-*` & `AC-001`..`AC-034` traceability.
+/// Gate 1: Bidirectional traceability between `specs/manifest.yaml` and `specs/*.md` (`REQ-*` & `AC-*`).
 fn gate_1_manifest_and_traceability(root: &Path) -> Result<()> {
+    use std::collections::BTreeSet;
+
     let manifest = std::fs::read_to_string(root.join("specs/manifest.yaml"))?;
     let file_re = Regex::new(r#"file:\s*"([^"]+)""#)?;
     let req_re = Regex::new(r"REQ-[A-Z]+-\d+")?;
@@ -109,25 +111,48 @@ fn gate_1_manifest_and_traceability(root: &Path) -> Result<()> {
         spec_count += 1;
     }
 
-    let mut req_count = 0usize;
-    for m in req_re.find_iter(&manifest) {
-        req_count += 1;
-        if !all_specs.contains(m.as_str()) {
-            bail!("Gate 1 failed: {} missing from spec bodies", m.as_str());
+    let manifest_reqs: BTreeSet<String> = req_re
+        .find_iter(&manifest)
+        .map(|m| m.as_str().to_string())
+        .collect();
+    for req in &manifest_reqs {
+        if !all_specs.contains(req.as_str()) {
+            bail!("Gate 1 failed: {req} in manifest.yaml is missing from spec bodies");
+        }
+    }
+    for m in req_re.find_iter(&all_specs) {
+        if !manifest_reqs.contains(m.as_str()) {
+            bail!(
+                "Gate 1 failed: {} defined in specs/*.md is not registered in specs/manifest.yaml",
+                m.as_str()
+            );
         }
     }
 
     let ac_doc = std::fs::read_to_string(root.join("specs/08-mvp-roadmap-and-acceptance.md"))?;
-    let mut ac_count = 0usize;
-    for m in ac_re.find_iter(&manifest) {
-        ac_count += 1;
-        if !ac_doc.contains(m.as_str()) {
-            bail!("Gate 1 failed: {} missing from SPEC-08", m.as_str());
+    let manifest_acs: BTreeSet<String> = ac_re
+        .find_iter(&manifest)
+        .map(|m| m.as_str().to_string())
+        .collect();
+    for ac in &manifest_acs {
+        if !ac_doc.contains(ac.as_str()) {
+            bail!("Gate 1 failed: {ac} in manifest.yaml is missing from SPEC-08");
+        }
+    }
+    for m in ac_re.find_iter(&all_specs) {
+        if !manifest_acs.contains(m.as_str()) {
+            bail!(
+                "Gate 1 failed: {} referenced in specs/*.md is not registered in specs/manifest.yaml",
+                m.as_str()
+            );
         }
     }
 
     println!(
-        "[PASS] Gate 1 (Manifest & Traceability): {spec_count} specs, {req_count} REQs, {ac_count} ACs verified."
+        "[PASS] Gate 1 (Manifest & Traceability): {} specs, {} REQs, {} ACs bidirectionally verified.",
+        spec_count,
+        manifest_reqs.len(),
+        manifest_acs.len()
     );
     Ok(())
 }

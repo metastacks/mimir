@@ -21,7 +21,7 @@ crates: []
 
 ## 1. Purpose
 
-Define the exact incremental delivery phases for the **macOS Apple Silicon MVP**, explicitly separate **Post-MVP** capabilities, and establish concrete, testable Acceptance Criteria (`AC-001` through `AC-034`) that govern completion of every specification.
+Define the exact incremental delivery phases for the **macOS Apple Silicon MVP**, explicitly separate **Post-MVP** capabilities, and establish concrete, testable Acceptance Criteria (`AC-001` through `AC-039`) that govern completion of every specification.
 
 > **Gate Condition**: Implementation of **Phase 0** begins ONLY after the user approves `SPEC-00`–`SPEC-11` (`ADR-001` through `ADR-008` are now locked) and flips `implementation_allowed: true` in [`specs/manifest.yaml`](manifest.yaml).
 
@@ -62,6 +62,14 @@ Each phase ends with a runnable vertical slice and automated verification in `mi
   4. **`slmrs`** `mcp` (`slmrs mcp`) / `cli_json` (`slmrs recall --json`) plugin descriptor
 - Wire `meeting-context-scout` specialized sub-agent, pre-meeting pre-warm (`T - 3 min`), entity-triggered background prefetch, and Screen-Share Safe Mode.
 - **Exit Gate**: `AC-016` through `AC-019`, `AC-027`, and `AC-029` green; full end-to-end MVP replay suite passes.
+
+### Phase 5: Production Runtime Hardening, Live Transports & Native Bundle (`R1`–`R5`, Verified)
+- **Track R1 (`mimir-audio`, `mimir-stt`)**: Two-stage `SileroHybridVad` (`< -38 dBFS` RMS fast-reject + SHA-256-verified stateful 512-sample core with `EnergySpectralVad` fallback), lazy Whisper Metal loading with 2-minute idle GPU unload, and SHA-256-verified `SttModelRegistry` for Whisper and Parakeet TDT v3 (`REQ-STT-04`).
+- **Track R2 (`mimir-connectors`, `mimir-context`)**: Live in-process Google Workspace OAuth2 token refresh (`zeroize` hygiene) + Calendar/Drive/Gmail helpers (`REQ-CON-06`), full MCP JSON-RPC 2.0 Streamable HTTP + SSE client with `Mcp-Session-Id` re-handshake (`REQ-CON-07`), and `CalendarMeetingWindow` / `CalendarProbe` T-10m correlation (`REQ-CTX-06`).
+- **Track R3 (`mimir-brain`, `mimir-core`)**: Structured-JSON `GeminiLlmProvider` and `OllamaLlmProvider` (`REQ-BRN-07`), `LlmRouter::with_fallback` graceful degradation, normalized ADHD Reel anti-flicker deduplication, and SQLite `episodes` rolling cold-horizon compaction (`REQ-BRN-06`).
+- **Track R4 (`mimir-platform`, `mimir-app`, `macos/`)**: `SystemPowerAndDeviceMonitor` for macOS sleep/wake and CoreAudio hot-plug recovery (`REQ-UI-07`), `--background` + `~/Library/LaunchAgents/ai.mimir.app.plist` login-item installer (`REQ-UI-08`), `mimir-ui/desktop-shell` feature gating (`REQ-ARCH-05`), and Developer ID signed `/Applications/Mimir.app` bundle.
+- **Track R5 (`mimir-skills`, `skills/`, `fixtures/`)**: Parallel `meeting-context-scout` read-only connector fan-out (`REQ-SKL-06`) and guarded `"Mimir, remember..."` `remember-note` (`slmrs`) skill (`REQ-SKL-07`, `05_scout_and_remember.yaml`).
+- **Exit Gate**: `AC-035` through `AC-039` green across Linux WOPR/GitHub Actions CI and macOS Apple Silicon (`./scripts/wopr-verify.sh`).
 
 ---
 
@@ -130,3 +138,10 @@ Each phase ends with a runnable vertical slice and automated verification in `mi
 - **`AC-032` (Payment Card, SSN & API Key Egress Scrub)**: *Given* spoken or typed inputs containing valid Luhn card numbers, `3-2-4` SSNs, or API keys (`sk-...`, `AIza...`, `ghp_...`, `AKIA...`, JWTs), *when* processed by `mimir-guard`, *then* all secrets are masked to `[REDACTED:*]` while normal benign numbers (`"let's meet at 3:30 for 45 minutes"`, `"budget is 25 thousand"`) pass through uncorrupted.
 - **`AC-033` (Automatic Disk Audio Scrub & 8s Cooldown)**: *Given* `scrub_audio_on_secret = true`, *when* `mimir-guard` detects a spoken password/PIN/card in an utterance, *then* `mimir-audio` unlinks the corresponding `.ogg` segment immediately and holds an `8-second` cooldown masking subsequent paused credential dictation.
 - **`AC-034` (Sub-100 µs Low-Power Budget & Compile-Time Chokepoint)**: *Given* a 100-utterance benchmark corpus on Apple Silicon, *then* median `SpeechGuard::sanitize` execution time is `< 100 µs` per utterance with zero neural inference, and `mimir-harness` verifies `GuardedText` cannot be constructed outside `mimir-guard`.
+
+### Production Runtime Hardening & WOPR Tracks (`R1`–`R5`)
+- **`AC-035` (`SileroHybridVad` & `SttModelRegistry` Integrity — `SPEC-01`, `SPEC-02`)**: *Given* quiet room frames (`< -38 dBFS`) vs speech frames and configured STT models, *then* `SileroHybridVad` rejects quiet frames at Stage 0 with zero model work, activates its stateful 512-sample recurrent core only when the ONNX artifact passes SHA-256/container checks (otherwise degrading cleanly to `EnergySpectralVad`), and `SttModelRegistry` enforces SHA-256 verification and atomic downloads across Whisper and Parakeet TDT v3.
+- **`AC-036` (Live In-Process GWS OAuth2, MCP Streamable HTTP/SSE & `CalendarMeetingWindow` — `SPEC-03`, `SPEC-05`)**: *Given* in-process Google Workspace OAuth2 credentials and an MCP Streamable HTTP/SSE endpoint, *then* token refresh and Calendar/Drive/Gmail reads execute in-process with `zeroize` secret hygiene, MCP `initialize` -> `notifications/initialized` -> `tools/call` propagates `Mcp-Session-Id` (re-handshaking on session expiry), and `CalendarProbe` drives `MeetingUpcoming` (`<= 10 min`) and active meeting correlation while degrading benignly on errors.
+- **`AC-037` (Structured-JSON Gemini/Ollama Providers, Router Fallback & Rolling `episodes` Compaction — `SPEC-04`)**: *Given* `GeminiLlmProvider` (`responseMimeType: "application/json"`) and `OllamaLlmProvider` (`format: "json"`, `stream: false`) behind `LlmRouter::with_fallback`, *when* primary providers fail or are offline and cold-horizon utterances are evicted, *then* the router degrades cleanly to fallback providers and evicted spans persist into SQLite `episodes` and feed subsequent prompt windows.
+- **`AC-038` (Sleep/Wake & CoreAudio Hot-Plug Recovery + LaunchAgent Login Item — `SPEC-07`)**: *Given* macOS sleep/wake transitions, CoreAudio input topology changes, or `--install-login-item` / `--uninstall-login-item` CLI flags, *then* `SystemPowerAndDeviceMonitor` pauses capture across sleep and re-acquires the preferred input on wake/replug without crashing, and `LaunchAgentManager` writes/removes `~/Library/LaunchAgents/ai.mimir.app.plist` (`--background`).
+- **`AC-039` (Parallel `meeting-context-scout` Fan-Out & Guarded `remember-note` Skill — `SPEC-10`)**: *Given* multiple read-only connectors and a spoken `"Mimir, remember..."` utterance, *then* `meeting-context-scout` queries connectors concurrently under bounded per-connector timeouts with deduplicated ranking, and `remember-note` persists only `GuardedText` through `slmrs` (`05_scout_and_remember.yaml`).
