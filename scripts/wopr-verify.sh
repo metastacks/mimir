@@ -9,11 +9,16 @@ if command -v sccache &>/dev/null && [[ -z "${RUSTC_WRAPPER:-}" ]]; then
   export RUSTC_WRAPPER="sccache"
 fi
 
-echo "==> [1/4] Checkingheadless/default feature compilation & tests..."
+echo "==> [1/4] Checking default feature compilation & tests..."
 cargo test --workspace
 
-echo "==> [2/4] Running Clippy lints across workspace..."
-cargo clippy --workspace --all-targets -- -D warnings
+echo "==> [2/4] Running strict lints across workspace..."
+if cargo clippy --version &>/dev/null; then
+  cargo clippy --workspace --all-targets -- -D warnings
+else
+  echo "    (clippy component not installed; enforcing RUSTFLAGS='-D warnings' cargo check)"
+  RUSTFLAGS="-D warnings" cargo check --workspace --all-targets
+fi
 
 echo "==> [3/4] Running Mimir 5-Gate Verification Harness (SPEC-00..SPEC-11, AC-001..AC-034)..."
 cargo run -p mimir-harness
