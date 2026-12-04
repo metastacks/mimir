@@ -5,6 +5,12 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
+if [[ -d "/opt/rustup" ]]; then
+  export RUSTUP_HOME="${RUSTUP_HOME:-/opt/rustup}"
+  export CARGO_HOME="${CARGO_HOME:-/sandbox/.cargo}"
+  export PATH="/sandbox/.cargo/bin:/opt/cargo/bin:${PATH}"
+fi
+
 if command -v sccache &>/dev/null && [[ -z "${RUSTC_WRAPPER:-}" ]]; then
   export RUSTC_WRAPPER="sccache"
 fi
