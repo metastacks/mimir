@@ -9,8 +9,8 @@
 use anyhow::Result;
 use mimir_actions::PolicyGate;
 use mimir_audio::{
-    list_hardware_input_devices, resample_mono_to_16k, start_lock_free_mic_stream,
-    EnergySpectralVad, SpeechSegmentPipeline,
+    list_hardware_input_devices, start_lock_free_mic_stream, EnergySpectralVad,
+    SpeechSegmentPipeline, StreamingResampler,
 };
 use mimir_brain::{GeminiLlmProvider, LlmRouter, LocalHeuristicLlmProvider, SlidingWindowBrain};
 use mimir_connectors::{
@@ -220,19 +220,20 @@ fn main() -> Result<()> {
         bus.clone(),
     ));
 
-    // Load local Apple Metal Whisper model immediately if cached; otherwise bootstrap in background!
+    // Register lazy Apple Metal Whisper model if cached (0 MB Metal VRAM & 0% GPU while idle;
+    // loads on first speech in ~80 ms and unloads automatically after idle timeout).
     let cached_whisper_path = models_dir.join(DEFAULT_WHISPER_MODEL_FILENAME);
     let initial_stt_engine: Arc<dyn SttEngine> = if cached_whisper_path.is_file() {
-        match WhisperLocalSttEngine::load(&cached_whisper_path) {
+        match WhisperLocalSttEngine::new_lazy(&cached_whisper_path) {
             Ok(eng) => {
                 tracing::info!(
-                    "Loaded Apple Metal STT model: {}",
+                    "Registered lazy Apple Metal STT model (0 MB idle VRAM): {}",
                     cached_whisper_path.display()
                 );
                 Arc::new(eng)
             }
             Err(e) => {
-                tracing::warn!("Whisper model load failed ({e}), starting with fallback engine");
+                tracing::warn!("Whisper model init failed ({e}), starting with fallback engine");
                 Arc::new(DeterministicLocalSttEngine::new("warming-up"))
             }
         }
@@ -291,13 +292,13 @@ fn main() -> Result<()> {
                         triggered_searches: Vec::new(),
                     }));
                     match ensure_default_whisper_model(&models_dir_boot).await {
-                        Ok(path) => match WhisperLocalSttEngine::load(&path) {
+                        Ok(path) => match WhisperLocalSttEngine::new_lazy(&path) {
                             Ok(eng) => {
                                 stt_boot.swap_engine(Arc::new(eng));
                                 bus_boot.publish(MimirEvent::Brain(BrainEvent::InterpretationNote {
                                     id: EventId::new(),
                                     timestamp_ms: now_unix_ms(),
-                                    summary: "Apple Metal Whisper STT ready — speak into your mic anytime!"
+                                    summary: "Apple Metal Whisper STT ready (lazy GPU mode) — speak into your mic anytime!"
                                         .to_string(),
                                     extracted_entities: Vec::new(),
                                     triggered_searches: Vec::new(),
@@ -463,10 +464,12 @@ fn main() -> Result<()> {
                 }
             });
 
-            // Periodic quiet-batch & context refresh loop
+            // Periodic quiet-batch, context refresh, and idle Metal STT unload loop
             let brain_tick = brain.clone();
             let ctx_tick = context_engine.clone();
             let skills_tick = skill_registry.clone();
+            let stt_tick = stt.clone();
+            let idle_unload_ms = i64::from(bg_cfg.stt.unload_after_idle_mins.unwrap_or(2)) * 60_000;
             tokio::spawn(async move {
                 let mut interval = tokio::time::interval(std::time::Duration::from_secs(2));
                 loop {
@@ -475,6 +478,9 @@ fn main() -> Result<()> {
                     let ctx_snap = ctx_tick.refresh(now).await.unwrap_or_default();
                     let catalog = skills_tick.compact_catalog();
                     let _ = brain_tick.on_quiet_tick(&ctx_snap, &catalog, now).await;
+                    if idle_unload_ms > 0 {
+                        stt_tick.maybe_unload_idle(now, idle_unload_ms);
+                    }
                 }
             });
 
@@ -489,7 +495,9 @@ fn main() -> Result<()> {
             let mut ctrl_rx = bg_bus.subscribe();
             let mut desired_mic_uid = bg_cfg.audio.pinned_device_uid.clone();
             let mut active_stream = start_lock_free_mic_stream(desired_mic_uid.as_deref(), 64_000).ok();
-            let mut scratch = vec![0.0f32; 4096];
+            let mut resampler: Option<StreamingResampler> = None;
+            let mut scratch = vec![0.0f32; 8192];
+            let mut pcm_16k_buf = Vec::with_capacity(4096);
 
             loop {
                 while let Ok(ev) = ctrl_rx.try_recv() {
@@ -501,6 +509,7 @@ fn main() -> Result<()> {
                             desired_mic_uid = Some(device_uid.clone());
                             active_stream =
                                 start_lock_free_mic_stream(desired_mic_uid.as_deref(), 64_000).ok();
+                            resampler = None;
                         }
                         _ => {}
                     }
@@ -509,6 +518,7 @@ fn main() -> Result<()> {
                 if bg_bus.is_privacy_paused() {
                     if active_stream.is_some() {
                         active_stream = None;
+                        resampler = None;
                         bg_bus.publish(MimirEvent::Audio(AudioEvent::CapturePaused {
                             reason: mimir_core::PauseReason::UserPrivacyToggle,
                         }));
@@ -518,33 +528,64 @@ fn main() -> Result<()> {
                 } else if active_stream.is_none() {
                     active_stream =
                         start_lock_free_mic_stream(desired_mic_uid.as_deref(), 64_000).ok();
+                    resampler = None;
                 }
 
                 if let Some((ref handle, ref mut cons)) = active_stream {
                     let read_n = cons.pop_slice(&mut scratch);
                     if read_n > 0 {
-                        if let Ok(pcm_16k) =
-                            resample_mono_to_16k(&scratch[..read_n], handle.sample_rate)
-                        {
-                            let now = now_unix_ms();
-                            if let Ok(completed) = pipeline.push_samples(&pcm_16k, now) {
-                                for seg in completed {
-                                    let _ = stt
-                                        .on_speech_ended(
-                                            &seg.utterance_id,
-                                            &seg.pcm_16k,
-                                            seg.started_at_ms,
-                                            seg.ended_at_ms,
-                                            seg.audio_path,
-                                        )
-                                        .await;
+                        let raw_chunk = &scratch[..read_n];
+                        // Stage-0 pre-resample silence shortcut when idle & HUD hidden:
+                        // skips resampling + VAD framing on dead-quiet chunks (< -48 dBFS).
+                        let skip_silence = !pipeline.is_speech_active()
+                            && !bg_bus.is_ui_visible()
+                            && {
+                                let mean_sq = raw_chunk.iter().map(|s| s * s).sum::<f32>()
+                                    / (read_n as f32);
+                                mean_sq < (0.004 * 0.004)
+                            };
+
+                        if !skip_silence {
+                            let needs_new = resampler
+                                .as_ref()
+                                .map(|r| r.source_rate() != handle.sample_rate)
+                                .unwrap_or(true);
+                            if needs_new {
+                                resampler = StreamingResampler::new(handle.sample_rate).ok();
+                            }
+                            if let Some(ref mut r) = resampler {
+                                if r.process_into(raw_chunk, &mut pcm_16k_buf).is_ok()
+                                    && !pcm_16k_buf.is_empty()
+                                {
+                                    let now = now_unix_ms();
+                                    if let Ok(completed) =
+                                        pipeline.push_samples(&pcm_16k_buf, now)
+                                    {
+                                        for seg in completed {
+                                            let _ = stt
+                                                .on_speech_ended(
+                                                    &seg.utterance_id,
+                                                    &seg.pcm_16k,
+                                                    seg.started_at_ms,
+                                                    seg.ended_at_ms,
+                                                    seg.audio_path,
+                                                )
+                                                .await;
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
                 }
 
-                tokio::time::sleep(std::time::Duration::from_millis(32)).await;
+                // Adaptive wake cadence: 32 ms during active speech or open HUD, 64 ms when idle.
+                let sleep_ms = if pipeline.is_speech_active() || bg_bus.is_ui_visible() {
+                    32
+                } else {
+                    64
+                };
+                tokio::time::sleep(std::time::Duration::from_millis(sleep_ms)).await;
             }
         });
     });

@@ -3279,6 +3279,7 @@ dependencies = [
  "reqwest",
  "sha2",
  "tokio",
+ "tracing",
  "transcribe-rs",
 ]
 

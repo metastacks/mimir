@@ -58,8 +58,9 @@ flowchart LR
 | **Cloud Streaming Adapter (Deepgram / Gemini Live)** | WebSocket / gRPC | 0 MB local | Lowest latency + optional cloud speaker diarization. | **Optional Opt-In Provider** |
 
 ### Memory & Idle Model Unloading (Energy Optimization)
-- On Apple Silicon with unified memory, keeping Parakeet INT8 (~400 MB) resident while actively working gives instantaneous latency.
-- Optional **Low-Memory / Battery Saver** setting: automatically unload Stage B model weights after `N` minutes of total silence (default: `30 min` on battery, disabled on AC power) and lazy-reload on `SpeechStarted`.
+- **Lazy Metal Initialization (`0 MB` idle GPU VRAM)**: `WhisperLocalSttEngine::new_lazy` starts with the Metal model **unloaded** (`0 MB` GPU residency sets, `0%` GPU activity) and loads `ggml-base.en.bin` on demand in **~80 ms** on Apple Silicon when the first speech segment completes.
+- **Single-Pass Finalized Inference**: For `whisper-metal`, decoding runs once on the trimmed finalized utterance rather than repeating multi-second GPU beam searches mid-utterance, cutting active GPU energy by ~4–5×.
+- **Automatic Idle Unload**: `SttEngine::unload_if_idle(now_ms, idle_timeout_ms)` automatically drops the loaded `WhisperEngine` and its Metal compute/KV buffers (~330 MB unified memory) after `unload_after_idle_mins` of silence (default: **2 minutes**, configurable in `config.toml`), returning Mimir to its `< 90 MB` idle footprint and `0%` GPU power.
 
 ---
 

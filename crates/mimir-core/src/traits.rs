@@ -28,6 +28,11 @@ pub trait SttEngine: Send + Sync {
         full_pcm_16k: &[f32],
         hint_vocab: &[String],
     ) -> Result<RawSttOutput>;
+    /// Unloads model weights / GPU residency sets when idle for at least `idle_timeout_ms`.
+    /// Returns `true` if a loaded model was actually released.
+    fn unload_if_idle(&self, _now_ms: i64, _idle_timeout_ms: i64) -> bool {
+        false
+    }
 }
 
 #[async_trait]

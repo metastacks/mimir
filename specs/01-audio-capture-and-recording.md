@@ -63,8 +63,12 @@ flowchart LR
 
 ### 4.1 Audio Input & Device Management (`cpal`)
 - **Library**: `cpal` (CoreAudio on macOS, PipeWire/ALSA on Linux, AAudio on Android).
-- **Format Negotiation**:
-  - Request mono `16,000 Hz` directly when the device supports it; otherwise capture at native device sample rate (commonly `48,000 Hz` on macOS CoreAudio) and resample via `rubato` (fast sinc/FFT resampler) on the dedicated worker thread.
+- **Format Negotiation & Zero-Alloc Resampling**:
+  - Request mono `16,000 Hz` directly when the device supports it; otherwise capture at native device sample rate (commonly `48,000 Hz` on macOS CoreAudio) and resample on the dedicated worker thread via a persistent `StreamingResampler`:
+    - Exact integer ratios (`48 kHz -> 16 kHz`, `32 kHz -> 16 kHz`) use a zero-allocation boxcar decimation pass (0 FFTs, 0 heap allocations per tick).
+    - Non-integer rates (`44.1 kHz`) reuse a single `rubato::FftFixedIn` instance across ticks.
+  - **Stage-0 Pre-Resample Silence Shortcut & Adaptive Cadence**: When no speech is active and the Popover HUD is closed, chunks below `-48 dBFS` (`RMS < 0.004`) bypass resampling and VAD framing completely, and the worker sleeps `64 ms` (`15.6 Hz`) instead of `32 ms` (`31.25 Hz`).
+  - **Throttled Deadband Telemetry**: When the Popover HUD is open, `AudioEvent::Telemetry` is capped at `<= 10 Hz` (`100 ms`) and suppresses redundant idle silence frames (`< -48 dBFS`) so WebKit's Metal compositor stays quiescent during quiet periods.
   - Explicitly avoid triggering Bluetooth HFP/SCO downgrade on AirPods unless the user intentionally pinned AirPods as the Mimir microphone!
 - **Hot-Plug & Sleep/Wake Recovery**:
   - Listen for OS audio device list changes and macOS sleep/wake notifications (`mimir-platform`).
@@ -73,10 +77,10 @@ flowchart LR
 ### 4.2 Voice Activity Detection (Silero VAD)
 - **Model**: Silero VAD v5 quantized **INT8 ONNX** via `ort` (or pure-Rust `earshot` / WebRTC-style lightweight pre-gate for ultra-low power).
 - **Two-Stage Energy Gate (Battery Optimization)**:
-  1. **Stage 0 — RMS Floor Gate**: Compute frame RMS energy in pure Rust SIMD (~nanoseconds). If RMS stays below an adaptive noise floor for > 2 seconds, skip neural VAD inference and run a lightweight periodic probe (or run Silero INT8 on E-cores at ~0.2 ms per 32 ms frame — well under 1% of one E-core).
-  2. **Stage 1 — Silero VAD**: Runs on exact 512-sample frames (`32 ms` @ 16 kHz).
+  1. **Stage 0 — Adaptive RMS Floor Gate**: Compute frame RMS energy in pure Rust (~nanoseconds). Frames below `-38 dBFS` (`RMS < 0.012`) or `< 3.0×` the adaptive room noise floor (`0.003..0.025`) return immediately without waking downstream STT/GPU.
+  2. **Stage 1 — Voiced Gate / Silero VAD**: Runs on exact 512-sample frames (`32 ms` @ 16 kHz) with zero-crossing-rate speech-band filtering (`0.012..0.28`).
 - **Endpointing Parameters (Configurable)**:
-  - `speech_start_threshold`: `0.55` (consecutive active frames required: 3 = `96 ms`)
+  - `speech_start_threshold`: `0.55` (consecutive active frames required: `5` = `160 ms` to reject transient desk taps, coughs, and room HVAC hum)
   - `speech_end_threshold`: `0.35`
   - `pre_roll_ms`: `3000` (so the first syllable or wake word `"Mimir..."` is never clipped!)
   - `hangover_silence_ms`: `650` (natural pause tolerance before finalizing an utterance)

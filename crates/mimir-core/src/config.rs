@@ -138,7 +138,7 @@ impl Default for SttConfig {
         Self {
             engine: "parakeet-coreml".to_string(),
             model_dir: None,
-            unload_after_idle_mins: Some(30),
+            unload_after_idle_mins: Some(2),
             custom_vocabulary: vec![
                 "Mimir".to_string(),
                 "Granola".to_string(),

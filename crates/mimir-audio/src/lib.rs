@@ -110,16 +110,19 @@ pub trait VadDetector: Send {
     fn speech_probability(&mut self, frame_512: &[f32]) -> f32;
 }
 
-/// Ultra-low-power two-stage acoustic VAD (Stage 0 RMS floor gate + Stage 1 voiced-band
-/// energy + zero-crossing contour) running in nanoseconds with zero allocations.
+/// Ultra-low-power two-stage acoustic VAD (Stage 0 absolute + adaptive room noise floor
+/// gate + Stage 1 voiced-band SNR & zero-crossing contour) running in nanoseconds with
+/// zero heap allocations. Prevents room hum / HVAC from waking the STT GPU (`SPEC-01`).
 pub struct EnergySpectralVad {
     noise_floor_rms: f32,
+    initialized: bool,
 }
 
 impl Default for EnergySpectralVad {
     fn default() -> Self {
         Self {
-            noise_floor_rms: 0.0025,
+            noise_floor_rms: 0.006,
+            initialized: false,
         }
     }
 }
@@ -132,14 +135,20 @@ impl VadDetector for EnergySpectralVad {
         let sum_sq: f32 = frame.iter().map(|s| s * s).sum();
         let rms = (sum_sq / frame.len() as f32).sqrt();
 
-        // Stage 0: Fast RMS floor gate — near-zero rooms short-circuit immediately.
-        if rms < 0.003 {
-            self.noise_floor_rms = 0.995 * self.noise_floor_rms + 0.005 * rms.max(0.0005);
+        if !self.initialized {
+            self.noise_floor_rms = rms.clamp(0.003, 0.025);
+            self.initialized = true;
+        }
+
+        // Stage 0: Absolute floor gate (~ -38 dBFS). Quiet room hum never wakes STT/GPU.
+        if rms < 0.012 {
+            // Fast downward adaptation, gentle upward adaptation to track room noise cleanly.
+            let alpha = if rms < self.noise_floor_rms { 0.05 } else { 0.01 };
+            self.noise_floor_rms = ((1.0 - alpha) * self.noise_floor_rms + alpha * rms).max(0.003);
             return 0.02;
         }
 
-        // Compute zero-crossing rate & short-term dynamic modulation to reject steady fan hum
-        // and sharp ultra-brief keyboard clicks.
+        // Compute zero-crossing rate to reject broadband clicks/hiss.
         let mut zero_crossings = 0usize;
         let mut prev = frame[0];
         for &sample in &frame[1..] {
@@ -150,18 +159,19 @@ impl VadDetector for EnergySpectralVad {
         }
         let zcr = zero_crossings as f32 / frame.len() as f32;
 
-        // Broadband click / hiss check (human speech at 16 kHz typically has ZCR in 0.02..0.28).
-        let zcr_weight = if (0.015..=0.32).contains(&zcr) {
+        // Human voiced speech at 16 kHz typically falls in ZCR 0.012..0.28.
+        let zcr_weight = if (0.012..=0.28).contains(&zcr) {
             1.0
         } else {
-            0.35
+            0.25
         };
 
-        let snr = (rms / self.noise_floor_rms.max(0.001)).min(40.0);
-        if snr < 2.2 {
-            self.noise_floor_rms = 0.99 * self.noise_floor_rms + 0.01 * rms;
+        let snr = (rms / self.noise_floor_rms.max(0.003)).min(40.0);
+        if snr < 3.0 {
+            self.noise_floor_rms = (0.985 * self.noise_floor_rms + 0.015 * rms).min(0.03);
+            return 0.05;
         }
-        let raw_prob = ((snr - 2.0) / 8.0).clamp(0.0, 1.0) * zcr_weight;
+        let raw_prob = ((snr - 2.8) / 5.5).clamp(0.0, 1.0) * zcr_weight;
         raw_prob.clamp(0.0, 0.99)
     }
 }
@@ -268,6 +278,8 @@ pub struct SpeechSegmentPipeline {
     staging: VecDeque<f32>,
     active_utterance: Option<ActiveUtteranceState>,
     consecutive_voiced_frames: u32,
+    last_telemetry_ms: i64,
+    last_telemetry_silent: bool,
 }
 
 struct ActiveUtteranceState {
@@ -309,7 +321,14 @@ impl SpeechSegmentPipeline {
             staging: VecDeque::with_capacity(VAD_FRAME_SAMPLES * 4),
             active_utterance: None,
             consecutive_voiced_frames: 0,
+            last_telemetry_ms: 0,
+            last_telemetry_silent: false,
         }
+    }
+
+    /// Returns `true` while an active speech segment is being accumulated.
+    pub fn is_speech_active(&self) -> bool {
+        self.active_utterance.is_some()
     }
 
     /// Feed arbitrary-sized 16 kHz mono PCM chunks; returns any utterances finalized on this step.
@@ -330,13 +349,19 @@ impl SpeechSegmentPipeline {
             let prob = self.vad.speech_probability(&frame);
             let rms = frame_rms_db(&frame);
 
-            // Throttled telemetry emitted ONLY when Popover UI is open (`REQ-AUD-05`, `AC-026`).
-            if self.bus.is_ui_visible() {
-                self.bus.publish(MimirEvent::Audio(AudioEvent::Telemetry {
-                    rms_db: rms,
-                    vad_probability: prob,
-                    is_speech: self.active_utterance.is_some(),
-                }));
+            // Throttled telemetry emitted ONLY when Popover UI is open, capped at <= 10 Hz,
+            // and suppressed once bars have settled to silence (`REQ-AUD-05`, `AC-026`).
+            if self.bus.is_ui_visible() && (now_ms - self.last_telemetry_ms >= 100) {
+                let is_silent_bar = rms < -48.0 && self.active_utterance.is_none();
+                if !(is_silent_bar && self.last_telemetry_silent) {
+                    self.last_telemetry_ms = now_ms;
+                    self.last_telemetry_silent = is_silent_bar;
+                    self.bus.publish(MimirEvent::Audio(AudioEvent::Telemetry {
+                        rms_db: rms,
+                        vad_probability: prob,
+                        is_speech: self.active_utterance.is_some(),
+                    }));
+                }
             }
 
             if self.active_utterance.is_none() {
@@ -350,7 +375,8 @@ impl SpeechSegmentPipeline {
 
                 if prob >= self.cfg.speech_start_threshold {
                     self.consecutive_voiced_frames += 1;
-                    if self.consecutive_voiced_frames >= 3 {
+                    // Require 5 consecutive voiced frames (160 ms) to reject brief desk taps / clicks.
+                    if self.consecutive_voiced_frames >= 5 {
                         let utt_id = UtteranceId::new();
                         let pre_roll_ms =
                             (self.pre_roll.len() as i64 * 1_000) / i64::from(TARGET_SAMPLE_RATE);
@@ -505,32 +531,91 @@ fn frame_rms_db(frame: &[f32]) -> f32 {
     (20.0 * rms.log10()).clamp(-96.0, 0.0)
 }
 
-/// Resamples mono PCM from arbitrary hardware sample rates (e.g. 48 kHz CoreAudio) to 16 kHz.
+/// Zero-allocation-per-chunk stateful mono resampler targeting 16 kHz.
+///
+/// Uses an ultra-fast 3:1 low-pass decimation path for macOS CoreAudio's standard
+/// 48 kHz streams (0 FFTs, 0 heap allocations) and reuses a single `FftFixedIn`
+/// instance for non-integer rates like 44.1 kHz.
+pub struct StreamingResampler {
+    source_rate: u32,
+    decim_rem: Vec<f32>,
+    fft: Option<FftFixedIn<f32>>,
+    fft_rem: Vec<f32>,
+}
+
+impl StreamingResampler {
+    pub fn new(source_rate: u32) -> Result<Self> {
+        let is_exact_int_factor = source_rate >= TARGET_SAMPLE_RATE
+            && source_rate % TARGET_SAMPLE_RATE == 0;
+        let fft = if source_rate == TARGET_SAMPLE_RATE || is_exact_int_factor {
+            None
+        } else {
+            Some(FftFixedIn::<f32>::new(
+                source_rate as usize,
+                TARGET_SAMPLE_RATE as usize,
+                1024,
+                2,
+                1,
+            )?)
+        };
+        Ok(Self {
+            source_rate,
+            decim_rem: Vec::with_capacity(64),
+            fft,
+            fft_rem: Vec::with_capacity(2048),
+        })
+    }
+
+    pub fn source_rate(&self) -> u32 {
+        self.source_rate
+    }
+
+    /// Resamples `input` into `out` (cleared first, reusing caller's buffer capacity).
+    pub fn process_into(&mut self, input: &[f32], out: &mut Vec<f32>) -> Result<()> {
+        out.clear();
+        if input.is_empty() {
+            return Ok(());
+        }
+        if self.source_rate == TARGET_SAMPLE_RATE {
+            out.extend_from_slice(input);
+            return Ok(());
+        }
+        if self.source_rate > TARGET_SAMPLE_RATE && self.source_rate % TARGET_SAMPLE_RATE == 0 {
+            let factor = (self.source_rate / TARGET_SAMPLE_RATE) as usize;
+            self.decim_rem.extend_from_slice(input);
+            let usable = (self.decim_rem.len() / factor) * factor;
+            let inv = 1.0 / (factor as f32);
+            for chunk in self.decim_rem[..usable].chunks_exact(factor) {
+                let avg = chunk.iter().copied().sum::<f32>() * inv;
+                out.push(avg);
+            }
+            self.decim_rem.drain(..usable);
+            return Ok(());
+        }
+        if let Some(ref mut fft) = self.fft {
+            self.fft_rem.extend_from_slice(input);
+            while self.fft_rem.len() >= 1024 {
+                let block: Vec<f32> = self.fft_rem.drain(..1024).collect();
+                let waves = fft.process(&[block], None)?;
+                if let Some(ch0) = waves.first() {
+                    out.extend_from_slice(ch0);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Convenience one-shot resampler for WAV fixtures.
 pub fn resample_mono_to_16k(input: &[f32], source_rate: u32) -> Result<Vec<f32>> {
     if source_rate == TARGET_SAMPLE_RATE || input.is_empty() {
         return Ok(input.to_vec());
     }
-    let chunk_size = 1024usize;
-    let mut resampler = FftFixedIn::<f32>::new(
-        source_rate as usize,
-        TARGET_SAMPLE_RATE as usize,
-        chunk_size,
-        2,
-        1,
-    )?;
+    let mut r = StreamingResampler::new(source_rate)?;
     let mut out = Vec::with_capacity(
-        (input.len() * TARGET_SAMPLE_RATE as usize) / (source_rate as usize) + 256,
+        (input.len() * TARGET_SAMPLE_RATE as usize) / (source_rate as usize) + 64,
     );
-    for chunk in input.chunks(chunk_size) {
-        let mut padded = vec![0.0f32; chunk_size];
-        padded[..chunk.len()].copy_from_slice(chunk);
-        let waves = resampler.process(&[padded], None)?;
-        if let Some(ch0) = waves.first() {
-            let valid_len =
-                (chunk.len() * TARGET_SAMPLE_RATE as usize).div_ceil(source_rate as usize);
-            out.extend_from_slice(&ch0[..ch0.len().min(valid_len)]);
-        }
-    }
+    r.process_into(input, &mut out)?;
     Ok(out)
 }
 

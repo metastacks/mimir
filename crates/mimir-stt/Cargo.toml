@@ -19,4 +19,5 @@ tokio.workspace = true
 reqwest.workspace = true
 sha2.workspace = true
 hex.workspace = true
+tracing.workspace = true
 transcribe-rs = { version = "0.3.12", optional = true }
