@@ -9,6 +9,15 @@ if command -v sccache &>/dev/null && [[ -z "${RUSTC_WRAPPER:-}" ]]; then
   export RUSTC_WRAPPER="sccache"
 fi
 
+# Inside WOPR OpenShell sandboxes (`/sandbox` is a 2 GiB iSCSI PVC while `/tmp` sits
+# on gpu-0's 1.8 TiB local NVMe), place Cargo build artifacts on `/tmp/mimir-target`
+# and strip DWARF debuginfo in dev/test builds for fast, zero-ENOSPC verification.
+if [[ -d "/sandbox/workspace" && -z "${CARGO_TARGET_DIR:-}" ]]; then
+  export CARGO_TARGET_DIR="/tmp/mimir-target"
+  export CARGO_PROFILE_DEV_DEBUG="${CARGO_PROFILE_DEV_DEBUG:-0}"
+  export CARGO_PROFILE_TEST_DEBUG="${CARGO_PROFILE_TEST_DEBUG:-0}"
+fi
+
 echo "==> [1/4] Checking default feature compilation & tests..."
 cargo test --workspace
 
