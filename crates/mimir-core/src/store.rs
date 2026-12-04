@@ -46,6 +46,21 @@ pub struct ObsidianChunkHit {
     pub bm25_rank: f64,
 }
 
+/// A compacted conversation episode produced by rolling cold-horizon compaction
+/// of the brain's sliding window (`SPEC-04` §4, `REQ-BRN-06`).
+///
+/// `summary` was guarded `GuardedText` at insert time; it is returned as plain
+/// `String` because the redaction chokepoint is enforced at write time
+/// (`REQ-GRD-01`) and the stored text is already sanitized.
+#[derive(Clone, Debug)]
+pub struct StoredEpisode {
+    pub id: i64,
+    pub started_at_ms: i64,
+    pub ended_at_ms: i64,
+    pub summary: String,
+    pub entities: Vec<String>,
+}
+
 impl MimirStore {
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(parent) = path.parent() {
@@ -128,6 +143,14 @@ impl MimirStore {
                 title,
                 tags,
                 body
+            );
+
+            CREATE TABLE IF NOT EXISTS episodes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                started_at_ms INTEGER NOT NULL,
+                ended_at_ms INTEGER NOT NULL,
+                summary TEXT NOT NULL,
+                entities_json TEXT NOT NULL DEFAULT '[]'
             );
             "#,
         )?;
@@ -412,5 +435,129 @@ impl MimirStore {
             out.push(row?);
         }
         Ok(out)
+    }
+
+    /// Persists a compacted cold-horizon episode (`SPEC-04` §4, `REQ-BRN-06`).
+    ///
+    /// The summary MUST arrive as opaque `GuardedText` produced by `mimir-guard`
+    /// so unredacted speech can never be written to disk (`REQ-GRD-01`).
+    pub fn record_episode(
+        &self,
+        started_at_ms: i64,
+        ended_at_ms: i64,
+        summary: &GuardedText,
+        entities: &[String],
+    ) -> Result<()> {
+        let entities_json =
+            serde_json::to_string(entities).context("serializing episode entities_json")?;
+        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        conn.execute(
+            "INSERT INTO episodes (started_at_ms, ended_at_ms, summary, entities_json)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![started_at_ms, ended_at_ms, summary.as_str(), entities_json],
+        )?;
+        Ok(())
+    }
+
+    /// Returns the `limit` most recently ended compacted episodes, newest first
+    /// (`SPEC-04` §4, `REQ-BRN-06`).
+    pub fn recent_episodes(&self, limit: usize) -> Result<Vec<StoredEpisode>> {
+        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT id, started_at_ms, ended_at_ms, summary, entities_json
+             FROM episodes
+             ORDER BY ended_at_ms DESC, id DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |r| {
+            let entities_json: String = r.get(4)?;
+            let entities: Vec<String> = serde_json::from_str(&entities_json).unwrap_or_default();
+            Ok(StoredEpisode {
+                id: r.get(0)?,
+                started_at_ms: r.get(1)?,
+                ended_at_ms: r.get(2)?,
+                summary: r.get(3)?,
+                entities,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Test-only guarded summary constructor, sanctioned by `SPEC-11`
+    /// (`__new_from_speech_guard` is legal inside `#[cfg(test)]` unit tests).
+    fn guarded(s: &str) -> GuardedText {
+        GuardedText::__new_from_speech_guard(s.to_string(), Vec::new())
+    }
+
+    #[test]
+    fn episode_roundtrip_is_newest_first_with_entities() {
+        let store = MimirStore::open_in_memory().unwrap();
+        store
+            .record_episode(
+                1_000,
+                5_000,
+                &guarded("Q3 Panther Lake review"),
+                &["Panther Lake".to_string(), "Q3 Budget".to_string()],
+            )
+            .unwrap();
+        store
+            .record_episode(6_000, 9_000, &guarded("OpenShift cluster sizing"), &[])
+            .unwrap();
+        store
+            .record_episode(
+                10_000,
+                12_000,
+                &guarded("Wrap-up and handoff"),
+                &["Berlin".to_string()],
+            )
+            .unwrap();
+
+        let recent = store.recent_episodes(2).unwrap();
+        assert_eq!(recent.len(), 2);
+        assert_eq!(recent[0].ended_at_ms, 12_000);
+        assert_eq!(recent[0].summary, "Wrap-up and handoff");
+        assert_eq!(recent[0].entities, vec!["Berlin".to_string()]);
+        assert_eq!(recent[1].ended_at_ms, 9_000);
+        assert_eq!(recent[1].entities, Vec::<String>::new());
+
+        let all = store.recent_episodes(10).unwrap();
+        assert_eq!(all.len(), 3);
+        assert!(all.windows(2).all(|w| w[0].ended_at_ms >= w[1].ended_at_ms));
+        assert_eq!(
+            all[2].entities,
+            vec!["Panther Lake".to_string(), "Q3 Budget".to_string()]
+        );
+        assert!(all[0].id > all[2].id);
+    }
+
+    #[test]
+    fn episodes_table_survives_reopen_and_respects_zero_limit() {
+        let path = std::env::temp_dir().join(format!(
+            "mimir-episode-test-{}.sqlite",
+            uuid::Uuid::new_v4()
+        ));
+        {
+            let store = MimirStore::open(&path).unwrap();
+            store
+                .record_episode(100, 200, &guarded("Persistent episode"), &["Entity".to_string()])
+                .unwrap();
+        }
+        let reopened = MimirStore::open(&path).unwrap();
+        let episodes = reopened.recent_episodes(5).unwrap();
+        assert_eq!(episodes.len(), 1);
+        assert_eq!(episodes[0].summary, "Persistent episode");
+        assert_eq!(episodes[0].entities, vec!["Entity".to_string()]);
+        assert!(reopened.recent_episodes(0).unwrap().is_empty());
+        drop(reopened);
+        let _ = std::fs::remove_file(&path);
     }
 }
