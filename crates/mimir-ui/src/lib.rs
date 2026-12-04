@@ -388,13 +388,20 @@ fn show_and_activate_hud(win: &dioxus::desktop::DesktopContext, full_width: u32)
     win.window.set_focus();
 }
 
-/// Immediately hides the HUD, asks the background coordinator to drop Metal STT cleanly,
-/// and enforces a 300 ms failsafe exit so Quit Mimir ALWAYS succeeds even if a worker is busy.
-fn trigger_clean_quit(win: &dioxus::desktop::DesktopContext, bus: &EventBus) {
+/// Immediately hides the HUD and tray icon, asks the background coordinator to drop Metal STT,
+/// and guarantees process exit within 100 ms so Mimir cleanly leaves the menu bar / taskbar.
+fn trigger_clean_quit(
+    win: &dioxus::desktop::DesktopContext,
+    tray: &Option<dioxus::desktop::trayicon::TrayIcon>,
+    bus: &EventBus,
+) {
     win.window.set_visible(false);
+    if let Some(t) = tray {
+        let _ = t.set_visible(false);
+    }
     bus.publish(MimirEvent::Ui(UiCommand::QuitApp));
     std::thread::spawn(|| {
-        std::thread::sleep(std::time::Duration::from_millis(300));
+        std::thread::sleep(std::time::Duration::from_millis(100));
         std::process::exit(0);
     });
 }
@@ -418,7 +425,7 @@ pub fn launch_menubar_hud(
 
     let cfg = Config::new()
         .with_window(window_builder)
-        .with_close_behaviour(WindowCloseBehaviour::WindowHides);
+        .with_close_behaviour(WindowCloseBehaviour::WindowCloses);
 
     if start_pinned {
         bus.set_ui_visible(true);
@@ -467,7 +474,10 @@ fn MimirHudApp() -> Element {
                 &PredefinedMenuItem::separator(),
                 &quit_item,
             ]);
-            let _tray = init_tray_icon(menu, Some(build_menubar_rgba_icon(initial_state)));
+            let tray = init_tray_icon(menu, Some(build_menubar_rgba_icon(initial_state)));
+            // Dioxus defaults `with_menu_on_left_click(false)`; explicitly enable it on macOS
+            // so left-clicking the menu bar icon always opens Show/Hide HUD & Quit Mimir.
+            tray.set_show_menu_on_left_click(true);
             if start_pinned {
                 show_and_activate_hud(&win_init, full_width);
             }
@@ -480,6 +490,7 @@ fn MimirHudApp() -> Element {
     use_tray_menu_event_handler({
         let bus = bus.clone();
         let win = win.clone();
+        let tray_for_menu = tray_handle.clone();
         move |event| match event.id().0.as_str() {
             "toggle_hud" => {
                 let next_open = !hud.read().visible;
@@ -521,23 +532,29 @@ fn MimirHudApp() -> Element {
                 }));
             }
             "quit_mimir" => {
-                trigger_clean_quit(&win, &bus);
+                trigger_clean_quit(&win, &tray_for_menu, &bus);
             }
             _ => {}
         }
     });
 
     // Auto-dismiss popover when clicking outside UNLESS pinned (`AC-025`),
-    // ignoring brief focus churn right after opening from the native menu bar.
+    // and ensure OS CloseRequested exits cleanly off the menu bar.
     use_wry_event_handler({
         let bus = bus.clone();
         let win = win.clone();
-        move |event, _| {
-            if let Event::WindowEvent {
+        let tray_for_close = tray_handle.clone();
+        move |event, _| match event {
+            Event::WindowEvent {
+                event: WindowEvent::CloseRequested,
+                ..
+            } => {
+                trigger_clean_quit(&win, &tray_for_close, &bus);
+            }
+            Event::WindowEvent {
                 event: WindowEvent::Focused(false),
                 ..
-            } = event
-            {
+            } => {
                 if last_shown_at.read().elapsed() < std::time::Duration::from_millis(600) {
                     return;
                 }
@@ -554,6 +571,7 @@ fn MimirHudApp() -> Element {
                     }));
                 }
             }
+            _ => {}
         }
     });
 
@@ -571,10 +589,11 @@ fn MimirHudApp() -> Element {
     use_future({
         let bus = bus.clone();
         let win = win.clone();
+        let tray_for_loop = tray_handle.clone();
         move || {
             let bus = bus.clone();
             let win = win.clone();
-            let tray_handle = tray_handle.clone();
+            let tray_handle = tray_for_loop.clone();
             async move {
                 let mut rx = bus.subscribe();
                 loop {
@@ -628,22 +647,20 @@ fn MimirHudApp() -> Element {
     let win_hide = win.clone();
     let bus_quit = bus.clone();
     let win_quit = win.clone();
+    let tray_quit = tray_handle.clone();
     let bus_quit_key = bus.clone();
     let win_quit_key = win.clone();
-    let win_focus = win.clone();
+    let tray_quit_key = tray_handle.clone();
     let win_drag = win.clone();
     let bus_send = bus.clone();
 
     rsx! {
         div {
             tabindex: "0",
-            onmousedown: move |_| {
-                win_focus.window.set_focus();
-            },
             onkeydown: move |evt| {
                 let is_q = matches!(evt.key(), Key::Character(ref s) if s.eq_ignore_ascii_case("q"));
                 if is_q && evt.modifiers().meta() {
-                    trigger_clean_quit(&win_quit_key, &bus_quit_key);
+                    trigger_clean_quit(&win_quit_key, &tray_quit_key, &bus_quit_key);
                 }
             },
             style: "font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif; \
@@ -761,13 +778,13 @@ fn MimirHudApp() -> Element {
                             "−"
                         }
                         button {
-                            title: "Quit Mimir (⌘Q)",
-                            style: "background: rgba(239, 68, 68, 0.22); color: #fca5a5; border: 1px solid rgba(239, 68, 68, 0.35); \
+                            title: "Quit Mimir completely (⌘Q)",
+                            style: "background: rgba(239, 68, 68, 0.25); color: #fecaca; border: 1px solid rgba(239, 68, 68, 0.45); \
                                     border-radius: 6px; padding: 2px 7px; font-size: 11px; font-weight: 700; cursor: pointer;",
                             onclick: move |_| {
-                                trigger_clean_quit(&win_quit, &bus_quit);
+                                trigger_clean_quit(&win_quit, &tray_quit, &bus_quit);
                             },
-                            "✕"
+                            "✕ Quit"
                         }
                     }
                 }
