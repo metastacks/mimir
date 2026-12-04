@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 mimir-core.workspace = true
+mimir-platform.workspace = true
 anyhow.workspace = true
 tokio.workspace = true
 dioxus.workspace = true

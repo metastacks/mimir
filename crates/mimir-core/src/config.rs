@@ -229,7 +229,7 @@ impl Default for UiConfig {
         Self {
             width: 400,
             height: 620,
-            start_pinned: false,
+            start_pinned: true,
             screen_share_safe: false,
             meet_extension_ws_port: 47831,
         }

@@ -3,15 +3,13 @@
 //! `AskUser` prompt card, Mini-Mode, Screen-Share Safe Mode, and the pinned
 //! bottom **ADHD Context Reel** (`SPEC-07`, `ADR-001`, `AC-023`–`AC-026`).
 
-use dioxus::desktop::tao::dpi::{LogicalPosition, LogicalSize, PhysicalPosition};
+use dioxus::desktop::tao::dpi::{LogicalPosition, LogicalSize};
 use dioxus::desktop::tao::event::{Event, WindowEvent};
 use dioxus::desktop::trayicon::menu::{Menu, MenuItem, PredefinedMenuItem};
-use dioxus::desktop::trayicon::{
-    init_tray_icon, use_tray_icon, Icon, MouseButton, MouseButtonState, TrayIconEvent,
-};
+use dioxus::desktop::trayicon::{init_tray_icon, use_tray_icon, Icon};
 use dioxus::desktop::{
-    use_global_shortcut, use_tray_icon_event_handler, use_tray_menu_event_handler,
-    use_window, use_wry_event_handler, Config, HotKeyState, WindowBuilder, WindowCloseBehaviour,
+    use_global_shortcut, use_tray_menu_event_handler, use_window, use_wry_event_handler, Config,
+    HotKeyState, WindowBuilder, WindowCloseBehaviour,
 };
 use dioxus::prelude::*;
 use mimir_core::{
@@ -362,6 +360,34 @@ pub fn build_menubar_rgba_icon(state: MenuBarState) -> Icon {
     Icon::from_rgba(rgba, size as u32, size as u32).expect("valid 32x32 RGBA tray icon")
 }
 
+/// Places the Popover HUD cleanly in the top-right corner of the active monitor.
+fn position_hud_top_right(win: &dioxus::desktop::DesktopContext, full_width: u32) {
+    if let Some(mon) = win
+        .window
+        .current_monitor()
+        .or_else(|| win.window.primary_monitor())
+    {
+        let scale = mon.scale_factor().max(1.0);
+        let mon_pos = mon.position();
+        let mon_size = mon.size();
+        let logical_x = (f64::from(mon_pos.x) / scale)
+            + (f64::from(mon_size.width) / scale)
+            - f64::from(full_width)
+            - 16.0;
+        let logical_y = (f64::from(mon_pos.y) / scale) + 36.0;
+        win.window
+            .set_outer_position(LogicalPosition::new(logical_x.max(16.0), logical_y));
+    }
+}
+
+/// Brings the Popover HUD into view and activates the macOS accessory app for immediate clicks/keys.
+fn show_and_activate_hud(win: &dioxus::desktop::DesktopContext, full_width: u32) {
+    position_hud_top_right(win, full_width);
+    win.window.set_visible(true);
+    mimir_platform::activate_macos_app();
+    win.window.set_focus();
+}
+
 /// Immediately hides the HUD, asks the background coordinator to drop Metal STT cleanly,
 /// and enforces a 300 ms failsafe exit so Quit Mimir ALWAYS succeeds even if a worker is busy.
 fn trigger_clean_quit(win: &dioxus::desktop::DesktopContext, bus: &EventBus) {
@@ -421,13 +447,16 @@ fn MimirHudApp() -> Element {
     });
     let mut input_draft = use_signal(String::new);
     let mut show_test_bar = use_signal(|| false);
+    let mut last_shown_at = use_signal(std::time::Instant::now);
 
-    // Initialize native menu bar icon + right-click native menu (`tray-icon` + `muda`).
+    // Initialize native menu bar icon + native dropdown menu (`tray-icon` + `muda`),
+    // and position/activate HUD cleanly when launched visible from Finder or Spotlight.
     use_hook({
         let initial_state = hud.read().menu_bar_state;
+        let win_init = win.clone();
         move || {
             let menu = Menu::new();
-            let toggle_item = MenuItem::with_id("toggle_hud", "Toggle Mimir HUD", true, None);
+            let toggle_item = MenuItem::with_id("toggle_hud", "Show / Hide Mimir HUD", true, None);
             let pause_item = MenuItem::with_id("toggle_pause", "Pause / Resume Mic", true, None);
             let mini_item = MenuItem::with_id("toggle_mini", "Toggle Mini ADHD Reel", true, None);
             let quit_item = MenuItem::with_id("quit_mimir", "Quit Mimir", true, None);
@@ -438,48 +467,16 @@ fn MimirHudApp() -> Element {
                 &PredefinedMenuItem::separator(),
                 &quit_item,
             ]);
-            let tray = init_tray_icon(menu, Some(build_menubar_rgba_icon(initial_state)));
-            // Keep Left-Click dedicated to toggling the Popover HUD and Right-Click for the native menu.
-            tray.set_show_menu_on_left_click(false);
+            let _tray = init_tray_icon(menu, Some(build_menubar_rgba_icon(initial_state)));
+            if start_pinned {
+                show_and_activate_hud(&win_init, full_width);
+            }
         }
     });
 
     let tray_handle = use_tray_icon();
 
-    // Left-click tray icon -> anchor top-right beneath menu bar icon & toggle visibility (`AC-023`).
-    use_tray_icon_event_handler({
-        let bus = bus.clone();
-        let win = win.clone();
-        move |event| {
-            if let TrayIconEvent::Click {
-                button: MouseButton::Left,
-                button_state: MouseButtonState::Up,
-                rect,
-                ..
-            } = event
-            {
-                let next_open = !hud.read().visible;
-                let is_mini = hud.read().mini_mode;
-                hud.write().visible = next_open;
-                if next_open {
-                    let target_x = (rect.position.x as i32 - (full_width as i32 / 2)).max(40);
-                    let target_y = (rect.position.y as i32 + rect.size.height as i32 + 6).max(28);
-                    win.window
-                        .set_outer_position(PhysicalPosition::new(target_x, target_y));
-                    win.window.set_visible(true);
-                    win.window.set_focus();
-                } else {
-                    win.window.set_visible(false);
-                }
-                bus.publish(MimirEvent::Ui(UiCommand::SetVisibility {
-                    open: next_open,
-                    mini_mode: is_mini,
-                }));
-            }
-        }
-    });
-
-    // Right-click menu actions.
+    // Menu bar dropdown actions (works reliably on both left-click and right-click on macOS).
     use_tray_menu_event_handler({
         let bus = bus.clone();
         let win = win.clone();
@@ -488,7 +485,12 @@ fn MimirHudApp() -> Element {
                 let next_open = !hud.read().visible;
                 let is_mini = hud.read().mini_mode;
                 hud.write().visible = next_open;
-                win.window.set_visible(next_open);
+                if next_open {
+                    last_shown_at.set(std::time::Instant::now());
+                    show_and_activate_hud(&win, full_width);
+                } else {
+                    win.window.set_visible(false);
+                }
                 bus.publish(MimirEvent::Ui(UiCommand::SetVisibility {
                     open: next_open,
                     mini_mode: is_mini,
@@ -503,10 +505,16 @@ fn MimirHudApp() -> Element {
             }
             "toggle_mini" => {
                 let next_mini = !hud.read().mini_mode;
-                hud.write().mini_mode = next_mini;
+                {
+                    let mut w = hud.write();
+                    w.mini_mode = next_mini;
+                    w.visible = true;
+                }
                 let h = if next_mini { 145.0 } else { f64::from(full_height) };
                 win.window
                     .set_inner_size(LogicalSize::new(f64::from(full_width), h));
+                last_shown_at.set(std::time::Instant::now());
+                show_and_activate_hud(&win, full_width);
                 bus.publish(MimirEvent::Ui(UiCommand::SetVisibility {
                     open: true,
                     mini_mode: next_mini,
@@ -519,7 +527,8 @@ fn MimirHudApp() -> Element {
         }
     });
 
-    // Auto-dismiss popover when clicking outside UNLESS pinned (`AC-025`).
+    // Auto-dismiss popover when clicking outside UNLESS pinned (`AC-025`),
+    // ignoring brief focus churn right after opening from the native menu bar.
     use_wry_event_handler({
         let bus = bus.clone();
         let win = win.clone();
@@ -529,6 +538,9 @@ fn MimirHudApp() -> Element {
                 ..
             } = event
             {
+                if last_shown_at.read().elapsed() < std::time::Duration::from_millis(600) {
+                    return;
+                }
                 let (is_visible, is_pinned, is_mini) = {
                     let r = hud.read();
                     (r.visible, r.pinned, r.mini_mode)

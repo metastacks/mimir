@@ -213,3 +213,21 @@ pub fn configure_macos_accessory_app() {
         }
     }
 }
+
+/// Activates the macOS accessory app so the Popover HUD comes to the foreground and
+/// accepts keyboard shortcuts (`⌘Q`) and first-click events immediately.
+pub fn activate_macos_app() {
+    #[cfg(target_os = "macos")]
+    {
+        use objc2::msg_send;
+        use objc2::runtime::{AnyClass, AnyObject};
+        unsafe {
+            if let Some(ns_app_cls) = AnyClass::get(c"NSApplication") {
+                let app: *mut AnyObject = msg_send![ns_app_cls, sharedApplication];
+                if !app.is_null() {
+                    let _: () = msg_send![app, activateIgnoringOtherApps: true];
+                }
+            }
+        }
+    }
+}
