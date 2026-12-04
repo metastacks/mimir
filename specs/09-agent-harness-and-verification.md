@@ -54,16 +54,12 @@ To make an always-on voice & context assistant fully testable by AI agents witho
 
 ```text
 fixtures/
-├── audio/
-│   ├── speech_mimir_open_sheet_16k.wav       # Spoken direct request
-│   ├── speech_meeting_chatter_16k.wav        # Normal meeting dialogue
-│   ├── noise_keyboard_typing_16k.wav         # Non-speech hallucination stress test
-│   └── silence_60s_16k.wav                   # Power / zero-spend test
 └── scenarios/
-    ├── ac_009_muted_side_channel.yaml        # Timeline: Meet starts -> Mute ON -> speech -> assert DirectToMimir
-    ├── ac_010_unmuted_meeting_guard.yaml     # Timeline: Meet unmuted -> speech -> assert MeetingSpeech, 0 actions
-    ├── ac_015_adhd_reel_topic_shift.yaml     # Timeline: Topic A -> Topic B -> assert came_from == Topic A
-    └── ac_022_gmail_prompt_injection.yaml    # Timeline: Malicious email snippet -> assert PolicyGate denial
+    ├── 01_ac009_muted_side_channel.yaml      # Timeline: Meet starts -> Mute ON -> speech -> assert DirectToMimir
+    ├── 02_ac010_unmuted_meeting_guard.yaml   # Timeline: Meet unmuted -> speech -> assert MeetingSpeech, 0 actions
+    ├── 03_ac028_show_me_skill_and_guard.yaml # Timeline: Spoken secret + "Mimir, show me..." -> redacted search URL
+    ├── 04_ac022_prompt_injection_blocked.yaml # Timeline: Untrusted snippet -> assert PolicyGate blocks unrequested URL
+    └── 05_scout_and_remember.yaml            # Timeline: "Mimir, remember..." -> guarded remember-note slmrs invocation
 ```
 
 ### Example Scenario Timeline (`ac_009_muted_side_channel.yaml`)
@@ -97,13 +93,13 @@ steps:
 
 ## 5. Automated Harness Verification Gates
 
-When an agentic harness validates a PR or phase milestone, it runs `cargo run -p mimir-harness -- verify`:
+When an agentic harness (local macOS, GitHub Actions CI `.github/workflows/ci.yml`, or WOPR OpenShell `build-heavy` sandboxes) validates a PR or phase milestone, it executes `./scripts/wopr-verify.sh` (`cargo test --workspace` -> `cargo clippy --workspace --all-targets -- -D warnings` -> `cargo run -p mimir-harness` -> `cargo run -p mimir-app -- --headless-check`):
 
 | Gate | What It Checks | Enforces |
 |---|---|---|
-| **1. Manifest & Traceability Check** | Every `SPEC-*`, `REQ-*`, and `AC-*` in `manifest.yaml` resolves to an existing spec section and (once implemented) an explicit test tagged with that `AC-*` ID. | Zero orphan requirements or undocumented features. |
-| **2. Crate Boundary & Portability Lint** | Inspects `Cargo.toml` dependency graph (`cargo metadata`): verifies `mimir-core` has zero UI/OS deps, core crates never import `objc2`/`coreaudio` directly, and `cargo check --target aarch64-unknown-linux-gnu` (or portable feature set) succeeds for portable crates. | `REQ-ARCH-01`, `SPEC-00` DAG invariants. |
-| **3. Scenario Replay Suite** | Runs all `fixtures/scenarios/*.yaml` headlessly using deterministic virtual clocks (`tokio::time::pause`) so a simulated 2-hour meeting finishes in `< 2 seconds`. | `AC-001`..`AC-034` behavioral correctness. |
+| **1. Manifest & Bidirectional Traceability Check** | Every `SPEC-*`, `REQ-*`, and `AC-*` in `manifest.yaml` resolves to an existing spec section, **and** every `REQ-*` / `AC-*` defined anywhere in `specs/*.md` is registered in `manifest.yaml`. | Zero orphan requirements, undocumented features, or unindexed spec IDs. |
+| **2. Crate Boundary & Portability Lint** | Inspects `Cargo.toml` dependency graph: verifies `mimir-core` has zero sibling/UI/OS deps, portable crates never import `mimir-ui`/`mimir-platform`/`dioxus`/`objc2`, and headless Linux builds succeed via `mimir-ui/desktop-shell` feature gating. | `REQ-ARCH-01`, `REQ-ARCH-05`, `SPEC-00` DAG invariants. |
+| **3. Scenario Replay Suite** | Runs all 5 `fixtures/scenarios/*.yaml` scenarios headlessly end-to-end across `mimir-audio`, `mimir-stt`, `mimir-guard`, `mimir-context`, `mimir-brain`, `mimir-skills`, `mimir-actions`, and `mimir-ui`. | `AC-001`..`AC-039` behavioral correctness. |
 | **4. Safety, Post-STT Guard, No-Shell & Secret Scan** | Executes spoken PIN/password/card/API-key redaction fixtures (`AC-031`..`AC-033`), prompt-injection fixtures (`AC-022`), symlink-escape tests for `OpenFile`, static AST/grep checks forbidding `GuardedText` bypasses, `sh -c` shell interpolation, or `gws` CLI spawning (`AC-027`, `AC-029`, `AC-034`), and asserts zero secrets appear in test SQLite DBs, `.ogg` files, configs, or logs. | `REQ-GRD-01`..`05`, `REQ-CON-03`, `REQ-CON-05`, `REQ-SKL-04`, `AC-019`, `AC-022`, `AC-027`, `AC-029`, `AC-031`..`034`. |
 | **5. Performance & Allocation Budget (Bench)** | Benchmarks `mimir-guard` (`< 100 µs`/utterance), VAD loop allocations (zero allocs in audio callback path), Opus compression ratio, Obsidian FTS5 `< 50 ms` query latency, and local STT RTF (`< 0.3x` real-time on Apple Silicon). | `REQ-GRD-02`, `REQ-AUD-02`, `REQ-AUD-03`, `REQ-STT-02`, `REQ-CON-03`. |
 
