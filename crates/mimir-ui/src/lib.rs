@@ -8,8 +8,8 @@ use dioxus::desktop::tao::event::{Event, WindowEvent};
 use dioxus::desktop::trayicon::menu::{Menu, MenuItem, PredefinedMenuItem};
 use dioxus::desktop::trayicon::{init_tray_icon, use_tray_icon, Icon};
 use dioxus::desktop::{
-    use_global_shortcut, use_tray_menu_event_handler, use_window, use_wry_event_handler, Config,
-    HotKeyState, WindowBuilder, WindowCloseBehaviour,
+    use_global_shortcut, use_muda_event_handler, use_tray_menu_event_handler, use_window,
+    use_wry_event_handler, Config, HotKeyState, WindowBuilder, WindowCloseBehaviour,
 };
 use dioxus::prelude::*;
 use mimir_core::{
@@ -457,8 +457,9 @@ fn MimirHudApp() -> Element {
     let mut last_shown_at = use_signal(std::time::Instant::now);
 
     // Initialize native menu bar icon + native dropdown menu (`tray-icon` + `muda`),
-    // and position/activate HUD cleanly when launched visible from Finder or Spotlight.
-    use_hook({
+    // keeping `Menu` and all `MenuItem`s alive for the entire app lifetime so macOS
+    // `muda` `MenuChild` ivar pointers remain valid when items are clicked!
+    let _menu_keepalive = use_hook({
         let initial_state = hud.read().menu_bar_state;
         let win_init = win.clone();
         move || {
@@ -466,32 +467,34 @@ fn MimirHudApp() -> Element {
             let toggle_item = MenuItem::with_id("toggle_hud", "Show / Hide Mimir HUD", true, None);
             let pause_item = MenuItem::with_id("toggle_pause", "Pause / Resume Mic", true, None);
             let mini_item = MenuItem::with_id("toggle_mini", "Toggle Mini ADHD Reel", true, None);
+            let sep_item = PredefinedMenuItem::separator();
             let quit_item = MenuItem::with_id("quit_mimir", "Quit Mimir", true, None);
             let _ = menu.append_items(&[
                 &toggle_item,
                 &pause_item,
                 &mini_item,
-                &PredefinedMenuItem::separator(),
+                &sep_item,
                 &quit_item,
             ]);
-            let tray = init_tray_icon(menu, Some(build_menubar_rgba_icon(initial_state)));
+            let tray = init_tray_icon(menu.clone(), Some(build_menubar_rgba_icon(initial_state)));
             // Dioxus defaults `with_menu_on_left_click(false)`; explicitly enable it on macOS
             // so left-clicking the menu bar icon always opens Show/Hide HUD & Quit Mimir.
             tray.set_show_menu_on_left_click(true);
             if start_pinned {
                 show_and_activate_hud(&win_init, full_width);
             }
+            (menu, toggle_item, pause_item, mini_item, sep_item, quit_item)
         }
     });
 
     let tray_handle = use_tray_icon();
 
-    // Menu bar dropdown actions (works reliably on both left-click and right-click on macOS).
-    use_tray_menu_event_handler({
+    // Shared menu-item dispatcher wired to both tray-menu and muda event hooks on macOS.
+    let dispatch_menu_id = {
         let bus = bus.clone();
         let win = win.clone();
         let tray_for_menu = tray_handle.clone();
-        move |event| match event.id().0.as_str() {
+        move |menu_id: &str| match menu_id {
             "toggle_hud" => {
                 let next_open = !hud.read().visible;
                 let is_mini = hud.read().mini_mode;
@@ -536,6 +539,16 @@ fn MimirHudApp() -> Element {
             }
             _ => {}
         }
+    };
+
+    use_tray_menu_event_handler({
+        let mut dispatch = dispatch_menu_id.clone();
+        move |event| dispatch(event.id().0.as_str())
+    });
+
+    use_muda_event_handler({
+        let mut dispatch = dispatch_menu_id;
+        move |event| dispatch(event.id().0.as_str())
     });
 
     // Auto-dismiss popover when clicking outside UNLESS pinned (`AC-025`),
