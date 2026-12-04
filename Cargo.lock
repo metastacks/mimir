@@ -3290,6 +3290,7 @@ dependencies = [
  "anyhow",
  "dioxus",
  "mimir-core",
+ "mimir-platform",
  "tokio",
 ]
 

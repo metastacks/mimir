@@ -3,7 +3,33 @@
 **Mimir** is a lightweight, energy-efficient, always-on ambient audio intelligence and context companion written in Rust. Starting on **macOS (Apple Silicon)** as a background menu bar application — and architected from day one for **Linux** and **Android** portability — Mimir continuously listens to a designated microphone, archives compressed speech to disk, streams local-first transcriptions, understands your live situational context (Google Calendar, Google Meet, Granola, and conference mute state), invokes verbal skills, and quietly surfaces relevant knowledge without getting in your way.
 
 > **Current Phase: MVP Implemented & Verified (`AC-001`–`AC-034` Passing)**  
-> Run `cargo run -p mimir-app` to launch the macOS menu bar companion (`cargo run -p mimir-app -- --headless-check` for a quick CLI smoke check) or `cargo run -p mimir-harness` to execute all 5 automated spec, security, DAG, benchmark, and replay verification gates. All specifications under [`specs/`](specs/) remain synchronized as the source of truth.
+> All specifications under [`specs/`](specs/) remain synchronized as the source of truth.
+
+## Quick Start (macOS Apple Silicon)
+
+### Prerequisites
+- Rust toolchain (`rustc` / `cargo`)
+- `cmake`, `pkg-config`, `opus`, and `librsvg` (`brew install cmake pkg-config opus librsvg`)
+
+### Run from Source
+```bash
+# Run full workspace unit tests and all 5 automated verification gates
+cargo test --workspace
+cargo run -p mimir-harness
+
+# Run live diagnostics (mic inputs, secret guard, Metal model, gws crate, Obsidian, skills)
+cargo run --release -p mimir-app -- --doctor
+
+# Launch menu bar companion with Popover HUD open
+cargo run --release -p mimir-app -- --open
+```
+
+### Build & Install Signed Native macOS Bundle (`/Applications/Mimir.app`)
+```bash
+# Generates AppIcon.icns, builds release binary, signs with your Developer ID Application
+# certificate (or ad-hoc fallback), verifies with codesign, and installs to /Applications
+make -C macos install
+```
 
 ---
 
