@@ -8,3 +8,6 @@
 mimir.db*
 .env
 .env.*
+macos/build/
+macos/icons/AppIcon.iconset/
+macos/icons/AppIcon.icns

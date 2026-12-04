@@ -121,7 +121,7 @@ fn main() -> Result<()> {
         .connectors
         .plugins_dir
         .clone()
-        .unwrap_or_else(|| PathBuf::from("plugins"));
+        .unwrap_or_else(|| resolve_bundled_dir("plugins"));
     let mut slmrs_conn_opt: Option<Arc<dyn ContextConnector>> = None;
     if let Ok(descs) = load_plugin_descriptors_dir(&plugins_dir) {
         for desc in descs {
@@ -148,7 +148,8 @@ fn main() -> Result<()> {
     }
 
     let skill_registry = Arc::new(SkillRegistry::new());
-    let _ = skill_registry.load_skills_dir(std::path::Path::new("skills"), false);
+    let bundled_skills_dir = resolve_bundled_dir("skills");
+    let _ = skill_registry.load_skills_dir(&bundled_skills_dir, false);
     for dir in &cfg.connectors.skills_dirs {
         let _ = skill_registry.load_skills_dir(dir, true);
     }
@@ -612,6 +613,20 @@ fn main() -> Result<()> {
 
 fn cfg_models_dir(data_dir: &std::path::Path) -> PathBuf {
     data_dir.join("models")
+}
+
+/// Resolves bundled `skills/` or `plugins/` directories inside `Mimir.app/Contents/Resources/`
+/// when launched as a native macOS app bundle, falling back to `./<name>` in local dev builds.
+fn resolve_bundled_dir(name: &str) -> PathBuf {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(macos_dir) = exe.parent() {
+            let bundle_res = macos_dir.join("../Resources").join(name);
+            if bundle_res.is_dir() {
+                return bundle_res;
+            }
+        }
+    }
+    PathBuf::from(name)
 }
 
 async fn run_live_doctor(
