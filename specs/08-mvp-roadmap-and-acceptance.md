@@ -77,11 +77,12 @@ Each phase ends with a runnable vertical slice and automated verification in `mi
 
 | Phase | Capability | Architectural Readiness from MVP |
 |---|---|---|
-| **v1.1** | **Additional Conferencing Probes & Deeper Specialized Skill Agents** (Zoom desktop Accessibility probe, Slack Huddles, Teams, Safari; multi-step read/summarize skill agents) | `ContextProbe` trait and `mimir-skills` sub-agent harness ready in MVP. |
-| **v1.2** | **Linux Desktop Support** (`PipeWire`, `StatusNotifierItem`, `xdg-open`, Chromium Meet extension) | `mimir-core`, `mimir-audio`, `mimir-stt`, `mimir-skills`, `mimir-ui` already portable; add `mimir-platform/linux`. |
-| **v1.3** | **Android Companion App** (`AAudio` Foreground Service, Moonshine/Parakeet INT8 ONNX, embedded `google-workspace` crate, Dioxus Mobile UI with bottom ADHD Reel) | Pure-Rust core + in-process `google-workspace` crate + Dioxus Mobile components ready. |
-| **v1.4** | **Streaming TTS Voice-Back** (headphone-only whispered answers via `TtsEngine` — Kokoro ONNX / Gemini TTS) | `TtsEngine` trait defined in `SPEC-02`; safety gate tied to `SituationalContext`. |
-| **v1.5** | **Optional System Audio Capture** (`ScreenCaptureKit` on macOS), **Mimir MCP Server**, & **Permissioned Write Skills** (create Obsidian note, Gmail draft, `slmrs remember`) | Extends `mimir-audio`, `rmcp` server mode, and `PolicyGate` Tier 3 confirmation. |
+| **v1.1** | **Minimal-Footprint Split Daemon (`mimird`) + Ephemeral Attachable HUD & 4-Stage Silence-First Audio Cascade** (Unix-socket daemon `< 20 MB` RSS with zero `WKWebView` while closed, zero-polling OS interrupt wakeups, `earshot` sub-µs micro-VAD + Apple ANE `SpeechDetector` / `sherpa-onnx` spoken-language gate before full STT — see §5) | `MimirEvent` / `UiCommand` bus already `serde`-serializable (`SPEC-00`); `VadDetector` & `SttEngine` already trait-isolated (`SPEC-01`, `SPEC-02`). |
+| **v1.2** | **Additional Conferencing Probes & Deeper Specialized Skill Agents** (Zoom desktop Accessibility probe, Slack Huddles, Teams, Safari; multi-step read/summarize skill agents) | `ContextProbe` trait and `mimir-skills` sub-agent harness ready in MVP. |
+| **v1.3** | **Linux Desktop Support** (`PipeWire`, `StatusNotifierItem`, `xdg-open`, Chromium Meet extension) | `mimir-core`, `mimir-audio`, `mimir-stt`, `mimir-skills`, `mimir-ui` already portable; add `mimir-platform/linux`. |
+| **v1.4** | **Android Companion App** (`AAudio` Foreground Service, `earshot` + Moonshine/Parakeet INT8 ONNX, embedded `google-workspace` crate, Dioxus Mobile UI with bottom ADHD Reel) | Pure-Rust core + in-process `google-workspace` crate + Dioxus Mobile components ready. |
+| **v1.5** | **Streaming TTS Voice-Back** (headphone-only whispered answers via `TtsEngine` — Kokoro ONNX / Gemini TTS) | `TtsEngine` trait defined in `SPEC-02`; safety gate tied to `SituationalContext`. |
+| **v1.6** | **Optional System Audio Capture** (`ScreenCaptureKit` on macOS), **Mimir MCP Server**, & **Permissioned Write Skills** (create Obsidian note, Gmail draft, richer `slmrs` workflows) | Extends `mimir-audio`, `rmcp` server mode, and `PolicyGate` Tier 3 confirmation. |
 
 ---
 
@@ -145,3 +146,60 @@ Each phase ends with a runnable vertical slice and automated verification in `mi
 - **`AC-037` (Structured-JSON Gemini/Ollama Providers, Router Fallback & Rolling `episodes` Compaction — `SPEC-04`)**: *Given* `GeminiLlmProvider` (`responseMimeType: "application/json"`) and `OllamaLlmProvider` (`format: "json"`, `stream: false`) behind `LlmRouter::with_fallback`, *when* primary providers fail or are offline and cold-horizon utterances are evicted, *then* the router degrades cleanly to fallback providers and evicted spans persist into SQLite `episodes` and feed subsequent prompt windows.
 - **`AC-038` (Sleep/Wake & CoreAudio Hot-Plug Recovery + LaunchAgent Login Item — `SPEC-07`)**: *Given* macOS sleep/wake transitions, CoreAudio input topology changes, or `--install-login-item` / `--uninstall-login-item` CLI flags, *then* `SystemPowerAndDeviceMonitor` pauses capture across sleep and re-acquires the preferred input on wake/replug without crashing, and `LaunchAgentManager` writes/removes `~/Library/LaunchAgents/ai.mimir.app.plist` (`--background`).
 - **`AC-039` (Parallel `meeting-context-scout` Fan-Out & Guarded `remember-note` Skill — `SPEC-10`)**: *Given* multiple read-only connectors and a spoken `"Mimir, remember..."` utterance, *then* `meeting-context-scout` queries connectors concurrently under bounded per-connector timeouts with deduplicated ranking, and `remember-note` persists only `GuardedText` through `slmrs` (`05_scout_and_remember.yaml`).
+
+---
+
+## 5. Post-MVP `v1.1` Blueprint: Split Daemon (`mimird`), Zero-Polling Wakeups & 4-Stage Power-Gated Audio Cascade
+
+Because Mimir spends the vast majority of each workday sitting quietly in silence, `v1.1` targets **near-zero background energy, memory, and thread wakeups** through three coordinated architectural upgrades:
+
+```mermaid
+flowchart LR
+    subgraph RT["CoreAudio DMA Callback (E-Core, Zero Alloc)"]
+        MIC["Raw Mic PCM<br/>(85–170 ms buffer)"] --> S0["Stage 0: Integer/SIMD Floor<br/>(< -42 dBFS, < 200 ns)<br/>Skips Resampler on Silence"]
+        S0 -->|"Above noise floor"| S1["Stage 1: earshot Micro-VAD<br/>(no_std, ~8 KiB L1 state, < 1 µs)<br/>Rejects typing / HVAC / bumps"]
+    end
+
+    subgraph Daemon["mimird Headless Daemon (< 20 MB RSS, 0 Timers When Silent)"]
+        S1 -->|"Notify edge wakeup"| S2["Stage 2: Spoken-Language Gate<br/>Apple SpeechDetector / SoundAnalysis (ANE)<br/>or Silero v5 INT8 + sherpa-onnx KWS"]
+        S2 -->|"Confirmed human speech<br/>(+ 3 s raw pre-roll)"| S3["Stage 3: Full STT + Guard<br/>Parakeet TDT v3 CoreML /<br/>Whisper Metal / SpeechTranscriber"]
+        S3 --> SOCK(("Unix Socket IPC<br/>mimir.sock (0600)"))
+    end
+
+    subgraph Clients["Ephemeral Attachable Clients (0 MB WebKit When Closed)"]
+        SOCK <-->|"UiSnapshot / UiCommand"| TRAY["Tiny Tray Stub (< 8 MB)<br/>Spawns HUD on click"]
+        TRAY -.->|"On-demand process"| HUD["Dioxus WKWebView HUD<br/>(Terminated when closed)"]
+        SOCK <--> CLI["mimir CLI / TUI"]
+    end
+```
+
+### 5.1 Split Background Daemon (`mimird`) + Ephemeral Attachable HUD
+- **Why Split**: Even when a `WKWebView` window is hidden inside a single macOS process, WebKit retains out-of-process `WebContent`, `Networking`, and `GPU` XPC helper processes (~60–90 MB combined RSS) plus an active main-thread `CFRunLoop`. Splitting the daemon from the UI eliminates the entire WebKit process tree during the 95%+ of the day when the HUD is closed, and lets the HUD or CLI restart/upgrade without dropping a single audio frame.
+- **`mimird` (Always-On Headless Service)**:
+  - Pure-Rust LaunchAgent (`QOS_CLASS_UTILITY` / Apple Silicon E-core pinned via `pthread_set_qos_class_self_np`), `< 20 MB` idle RSS, zero AppKit/WebKit linkage.
+  - Serves length-prefixed JSON/MessagePack frames of the existing `UiSnapshot`, `MimirEvent`, and `UiCommand` types over a `0600` Unix domain socket (`~/Library/Application Support/ai.mimir.app/mimir.sock`).
+- **Attachable HUD & Tray Client (`Mimir.app` + `mimir` CLI)**:
+  - A minimal `< 8 MB` `NSStatusItem` menu bar stub listens only for status-icon state deltas on `mimir.sock` and spawns/attaches the Dioxus Popover HUD process on click (hydrating immediately from `UiSnapshot`). Closing the HUD (or leaving it unpinned for 30 s) exits the WebView helper process completely (`0 MB` UI memory while idle).
+
+### 5.2 Zero-Polling Interrupt-Driven Idle Runtime
+To let macOS coalesce timers and keep Apple Silicon E-cores in deep idle C-states during silence, `mimird` eliminates periodic background polling loops:
+1. **Replace the `64 ms` audio worker sleep loop**: Widen the idle CoreAudio buffer quantum (`2048`–`4096` frames, `~85–170 ms` per hardware DMA interrupt) and park the async audio consumer on `tokio::sync::Notify`, waking **only** when Stage 1 (`earshot`) flags candidate voice activity. During silence, **zero Tokio tasks wake up**.
+2. **Replace the `2 s` hardware/power ticker with OS event callbacks**:
+   - **Mic hot-plug**: Register `AudioObjectAddPropertyListenerBlock` on `kAudioHardwarePropertyDevices` and `kAudioHardwarePropertyDefaultInputDevice` (`coreaudio-sys`) instead of enumerating CoreAudio devices every 2 seconds.
+   - **Sleep / wake**: Subscribe to IOKit `IORegisterForSystemPower` / `NSWorkspaceWillSleepNotification` & `DidWakeNotification` callbacks instead of wall-vs-monotonic clock polling.
+   - **Calendar windows**: Sleep via a single `tokio::time::sleep_until(next_transition_instant)` recomputed only when calendar events refresh.
+
+### 5.3 Recommended Crates, Models & Frameworks for the 4-Stage Audio Power Cascade
+
+| Stage | When It Runs | Recommended Crate / Framework / Model | Footprint & Cost | What It Filters Out |
+|---|---|---|---|---|
+| **Stage 0: Pre-Resampler Noise Floor** | Every CoreAudio DMA buffer (inside RT callback) | Custom SIMD/integer peak + mean-square gate (`< -42 dBFS`) **before** `rubato` `StreamingResampler` (raw samples still overwrite a 3 s circular pre-roll) | `< 200 ns` / buffer, `0` allocs, skips `rubato` FFT/FIR during silence (~80% lower idle callback CPU) | Digital/room silence, muted hardware mic |
+| **Stage 1: L1-Cache Micro-VAD** | Only on buffers passing Stage 0 | **[`earshot`](https://crates.io/crates/earshot)** crate (pure Rust, `#![no_std]`, fixed-point neural/feature detector on 256-sample `16 ms` frames; far fewer false positives than `webrtc-vad`, zero ONNX Runtime) | `< 1 µs` / frame, `~8 KiB` state + `~40 KiB` weights (stays in E-core L1 cache) | Keyboard typing, mouse clicks, HVAC hum, desk thumps, fan noise |
+| **Stage 2: Spoken-Language Gate** | Only when Stage 1 sustains `>= 120 ms` of voice-like energy (wakes `mimird` worker) | **macOS 26+ Native (Primary)**: Apple **`SpeechAnalyzer` + `SpeechDetector`** (or **`SoundAnalysis`** `SNClassifySoundRequest` speech class) on the **Apple Neural Engine (ANE)** + optional CoreAudio `VoiceProcessingIO` (`kAUVoiceIOProperty_MutedSpeechActivityEventListener`).<br/>**Cross-Platform Rust Fallback**: **`Silero VAD v5 INT8`** (`ort`) + **`sherpa-onnx` Zipformer Keyword Spotter** (~3 MB INT8) on E-cores | ANE milliwatt hardware block (`0 MB` app VRAM, `0%` GPU) or `< 1%` single E-core burst | Coughs, laughter, background music, TV/podcast bleed, non-linguistic vocalizations |
+| **Stage 3: Full Speech Recognition** | Only when Stage 2 confirms clear spoken language (replays 3 s pre-roll + live stream) | **Apple Silicon Primary**: **`Parakeet TDT v3 INT8`** (`transcribe-rs` / CoreML ANE) or Apple **`SpeechTranscriber`** (system-shared ANE weights), with lazy **`Whisper` Metal** fallback unloaded after 2 min of silence | Loaded on demand; `0 MB` VRAM & `0.0%` GPU/ANE during silence | Produces partial + final transcripts piped into `mimir-guard` (`< 100 µs`) |
+
+### 5.4 Target `v1.1` Idle Power & Footprint Budgets (10-Minute Silence Window, HUD Closed)
+- **`mimird` Resident Memory (RSS)**: `< 20 MB` (`0` WebKit / GPU processes running)
+- **Tokio / Application Timer Wakeups During Silence**: `0 wakeups/sec`
+- **Average Idle CPU (Apple Silicon)**: `< 0.2%` of 1 E-core (`0.0%` P-core, `0.0%` GPU, `0.0%` ANE during Stage-0/Stage-1 silence)
+- **Speech Onset Capture Fidelity**: `100%` of initial syllable preserved via the 3-second raw circular pre-roll re-sampled on Stage-1 -> Stage-2 transition.
