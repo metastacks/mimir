@@ -39,6 +39,12 @@ Design a **calm, ultra-scannable, low-power user interface** centered around a s
 - `REQ-UI-06`: UI components MUST be authored cleanly in **Dioxus 0.7+** (per `ADR-001`) over `mimir-core`'s typed `UiSnapshot` / `UiEvent` stream so the exact same component hierarchy scales from macOS desktop → Linux tray popover → Android mobile bottom-sheet UI.
 - `REQ-UI-07`: Mimir MUST survive macOS sleep/wake cycles and USB microphone hot-plug (e.g. `OBSBOT` unplug/replug): `mimir-platform`'s `SystemPowerAndDeviceMonitor` runs on the existing 2-second coordinator tick, detects sleep/wake via a monotonic-vs-wall-clock gap `> 4_000 ms` (`PowerLifecycleEvent::SystemWoke`) and input device list diffs (`DeviceTopologyChange`), and the audio worker MUST then cleanly re-attach the desired microphone via `DeviceSelector` (pinned → configured fallbacks → system default), publishing `AudioEvent::DeviceAttached` / `AudioEvent::DeviceFallback` / `AudioEvent::DeviceUnavailable` so the HUD and menu bar reflect the recovered input.
 - `REQ-UI-08`: Mimir MUST support macOS login-item startup via LaunchAgent: `mimir --install-login-item` writes `~/Library/LaunchAgents/io.mimir.app.plist` (`ProgramArguments = [<mimir binary>, --background]`, `RunAtLoad = true`, `KeepAlive = false`) using plain `std::fs` file I/O with zero shell / `launchctl` spawns, `mimir --uninstall-login-item` removes it, and `mimir --background` launches with the Popover HUD closed (overriding `ui.start_pinned`) so login startup stays quietly in the menu bar.
+- `REQ-UI-09` *(v1.1 — Option D Timeline Rail & Paragraph Coalescing, `ADR-010`)*: Zone 2 MUST replace segregated bucket loops and IM chat bubbles with a single unified chronological **Timeline Rail** (`40 px` monospace timestamp gutter + `2 px` vertical left rail color-coded by mode: `In Meeting`, `Muted Aside`, `To Mimir`, `Skill`, `Ambient`) containing ordered `TimelineBlock` entries. Consecutive same-mode utterances separated by `< 4.0 s` (with no topic shift) MUST coalesce into the same living block rather than spawning fragmented cards; when a new statement begins (mode change, topic shift, or pause `>= 4.0 s`), the settled entry remains on the rail and the timeline advances downward and repeats.
+- `REQ-UI-10` *(v1.1 — Top Tinted Running-Summary Inset & Soft De-Blur Refinement, `ADR-010`)*: Every `TimelineBlock` MUST display an obvious **Tinted Inset** callout (`rounded-lg`, mode-tinted border + subtle surface fill, `✦ Refining…` / `✦ Updated` / `✦ Summary` badge) positioned directly at the **top of that entry above its full live transcription**. Beneath the inset, `HudStateModel` MUST reconcile `confirmed_prefix` and `volatile_tail` (`SPEC-02` `REQ-STT-05`) via word-level diffing (`LCP` + `LCS`) so unchanged words remain pixel-locked while newly spoken and revised tokens animate with **Soft De-Blur** (`opacity` + gentle `blur(3 px) -> 0` entrance and `blur(2 px) -> 0` + brief primary tint on revised tokens; automatic opacity-only fallback under `prefers-reduced-motion`), respecting `<= 20 Hz` coalesced frame updates and `0%` hidden GPU (`AC-026`).
+- `REQ-UI-11` *(v1.1 — Chronological Inline Attachments & Streaming Replies)*: Context chips (`ContextItemsSurfaced`), skill ribbons (`SkillCompleted`), guard redaction notices (`[REDACTED:*]` inline pills), and progressive `BrainEvent::AssistantStreamDelta` responses MUST anchor chronologically inside or directly beneath their originating `TimelineBlock` rather than collecting in out-of-order top/bottom buckets.
+- `REQ-UI-12` *(v1.1 — Smart Auto-Scroll & Keyboard Input Ergonomics)*: Zone 2 MUST auto-scroll smoothly while anchored at the live edge, pause auto-scroll with a subtle `↓ Jump to live` control whenever the user manually scrolls upward, and submit `UiCommand::SubmitTextPrompt` when pressing `Enter` in the fallback text input field.
+- `REQ-PLT-01` *(v1.1 — Zero-Polling OS Event Listeners)*: `mimir-platform` MUST expose an interrupt-driven `PlatformEventStream` (`tokio::sync::mpsc::Receiver<SystemMonitorEvent>`) backed on macOS by native CoreAudio `AudioObjectAddPropertyListener` callbacks (`kAudioHardwarePropertyDevices`, `kAudioHardwarePropertyDefaultInputDevice`) and macOS sleep/wake notifications (`IORegisterForSystemPower` / `NSWorkspace`), eliminating the 2-second hardware/power polling ticker during silence (`0` idle timer wakeups/sec).
+- `REQ-PLT-02` *(v1.1 — Split `mimird` LaunchAgent & Ephemeral HUD Lifecycle)*: `LaunchAgentManager` MUST target the headless E-core `mimird` daemon (`QOS_CLASS_UTILITY` via `pthread_set_qos_class_self_np`) while the minimal tray stub (`< 8 MB`) spawns and detaches the ephemeral Dioxus `WKWebView` HUD process on demand so zero WebKit helper processes remain resident when the HUD is closed (`AC-058`, `AC-059`).
 
 ---
 
@@ -115,6 +121,37 @@ Default dimensions: **`400 px` wide × `620 px` tall** (user-resizable width `36
 │                                       [Meet · Muted · 3] │      contrast, anti-flicker)
 └──────────────────────────────────────────────────────────┘
 ```
+
+### 5.1 `v1.1` Zone 2 Specification — Option D Timeline Rail + Tinted Running-Summary Inset (`ADR-010`)
+
+In `v1.1` (`REQ-UI-09`–`REQ-UI-12`), Zone 2 eliminates IM chat bubbles and out-of-order sections in favor of a continuous **Timeline Rail** where every spoken block leads with an obvious **Tinted Inset** running summary right above its live transcription:
+
+```text
+  10:14  ● In Meeting  (2px emerald left rail; settled blocks gently recede to 0.80 opacity)
+         │ ┌────────────────────────────────────────────────────┐
+         │ │ ✦ SUMMARY                                  settled │  <- Tinted Inset at TOP
+         │ │ Align Panther Lake QBR with Q3 enablement; check   │     of this transcription
+         │ │ Preston's ETA on the test server rack.             │
+         │ └────────────────────────────────────────────────────┘
+         │ Let's make sure the Panther Lake QBR timeline aligns   <- Full settled transcript
+         │ with Q3 hardware enablement. Wait, did Preston confirm    right beneath inset
+         │ when the test server rack arrives?
+         │ [📝 Obsidian · Panther Lake QBR Notes ↗] [✉ Gmail ↗]   <- Inline block-anchored chips
+         │
+  10:16  ● Muted Aside · listening…  (2px amber left rail with subtle breathing pulse)
+         │ ┌────────────────────────────────────────────────────┐
+         │ │ ✦ REFINING…                                   live │  <- Updates progressively as
+         │ │ Revised: Move dry run from Tuesday → Oct 5 (rack). │     speaker self-corrects
+         │ └────────────────────────────────────────────────────┘
+         │ Let's keep the dry run on Tuesday afternoon—actually   <- Confirmed prefix (solid)
+         │ no, push it to October fifth instead so the rack...▌      + volatile tail (soft de-blur)
+```
+
+- **Refinement Motion (`Soft De-Blur`)**:
+  - Confirmed prefix tokens remain pixel-locked in place (`opacity: 0.90`, `filter: none`).
+  - Newly arriving volatile tokens fade and de-blur softly (`opacity: 0 -> 0.60`, `filter: blur(3px) -> 0`, `260 ms` `cubic-bezier(0.22, 1, 0.36, 1)`).
+  - Phonetic or semantic token revisions apply a targeted Soft De-Blur + brief subtle tint (`260–600 ms`) *only* to modified word spans while the top Tinted Inset cross-fades cleanly (`340 ms` ease-out).
+  - Under `@media (prefers-reduced-motion: reduce)`, blur and pulse animations disable automatically in favor of minimal `120 ms` opacity transitions.
 
 ---
 

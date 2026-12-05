@@ -29,6 +29,7 @@ Convert live speech segments from `mimir-audio` into **low-latency partial capti
 - `REQ-STT-03`: The STT subsystem MUST abstract engines behind a `SttEngine` trait so local models (`Parakeet TDT`, `Moonshine`, `Whisper`) and optional cloud streaming providers (`Deepgram`, `Gemini Live`) can be swapped via configuration without altering downstream crates.
 - `REQ-STT-04`: Model downloads and integrity verification (SHA-256) MUST be managed cleanly on first run into Mimir's local model cache directory (`~/Library/Application Support/Mimir/models/ggml-base.en.bin` via automatic background bootstrap + hot-swap or `mimir --download-model`), with clear progress reported to the UI.
 - `REQ-TTS-01`: Define a forward-compatible `TtsEngine` trait (stubbed/optional in MVP, active Post-MVP) so Mimir can later speak concise responses into your headphones when explicitly enabled (never playing audio aloud during an unmuted meeting).
+- `REQ-STT-05` *(v1.1 — Stage-2 Spoken-Language Gate & `LocalAgreement-2` Prefix Stabilization)*: `mimir-stt` MUST (a) gate Stage-3 full transcription behind a pluggable `SpokenLanguageGate` trait—using a macOS Apple Neural Engine (ANE) adapter (`SoundAnalysis` / `SpeechDetector`, `0%` GPU) on `target_os = "macos"` with a portable pure-Rust harmonicity + `3–8 Hz` syllable-modulation / optional `sherpa-onnx` fallback rejecting coughs, laughter, desk bumps, and steady music (`<= 5%` ESC-50 noise leak into Stage 3), and (b) stabilize streaming `TranscriptEvent::Partial` emissions via a `LocalAgreement-2` policy splitting each hypothesis into `confirmed_prefix: GuardedText`, `volatile_tail: GuardedText`, and a monotonic `revision: u64`—strictly piping the full concatenated hypothesis through `SpeechGuard` (`SPEC-11`) *before* splitting so no spoken secret straddling the prefix/tail boundary can ever escape unredacted.
 
 ---
 
@@ -103,6 +104,13 @@ pub enum TranscriptEvent {
     Partial {
         utterance_id: UtteranceId,
         text: GuardedText, // Compile-time enforced post-STT redaction (SPEC-11)
+        /// v1.1 (`REQ-STT-05`): Prefix agreed across consecutive LocalAgreement-2 windows
+        /// (or native ANE finalized run). Empty if engine emits unstabilized partials.
+        confirmed_prefix: GuardedText,
+        /// v1.1 (`REQ-STT-05`): Mutable trailing hypothesis rendered softer until settled.
+        volatile_tail: GuardedText,
+        /// v1.1 (`REQ-STT-05`): Monotonic per-utterance revision counter for deterministic UI diffing.
+        revision: u64,
         emitted_at_ms: i64,
     },
     Final {

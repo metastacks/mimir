@@ -54,6 +54,16 @@ decisions:
     decision: "Mandatory <100µs deterministic pure-Rust filter (mimir-guard: aho-corasick + linear RegexSet DFA + spoken-digit normalizer) enforced at compile time via GuardedText immediately after local STT, plus automatic .ogg disk scrub on credential hit"
     spec_ref: "SPEC-11"
     status: "accepted"
+  - id: "ADR-009"
+    title: "Split mimird Headless Daemon & Ephemeral Attachable HUD (v1.1)"
+    decision: "Split runtime into headless E-core mimird (<20 MB RSS, zero WebKit) + attachable tray/HUD client communicating via length-prefixed JSON over a 0600 Unix domain socket (mimir-ipc) preserving transparent EventBus semantics"
+    spec_ref: "SPEC-00"
+    status: "accepted"
+  - id: "ADR-010"
+    title: "Option D Timeline Rail + Tinted Running-Summary Inset + Soft De-Blur HUD (v1.1)"
+    decision: "Replace Zone 2 segregated lists and IM chat bubbles with a chronological Option D Timeline Rail (2px semantic left rail + timestamp gutter) topped on each block by an obvious Tinted Inset progressive running summary above the prefix-locked live transcription using Soft De-Blur token refinement"
+    spec_ref: "SPEC-07"
+    status: "accepted"
 
 specs:
   - id: "SPEC-00"
@@ -62,8 +72,9 @@ specs:
     status: "verified"
     phase: "mvp"
     depends_on: []
-    crates: ["mimir-core", "mimir-app"]
-    requirements: ["REQ-ARCH-01", "REQ-ARCH-02", "REQ-ARCH-03", "REQ-ARCH-04", "REQ-ARCH-05"]
+    crates: ["mimir-core", "mimir-ipc", "mimir-app"]
+    requirements: ["REQ-ARCH-01", "REQ-ARCH-02", "REQ-ARCH-03", "REQ-ARCH-04", "REQ-ARCH-05", "REQ-IPC-01", "REQ-IPC-02"]
+    acceptance_criteria: ["AC-056", "AC-057"]
 
   - id: "SPEC-01"
     file: "specs/01-audio-capture-and-recording.md"
@@ -72,8 +83,8 @@ specs:
     phase: "mvp"
     depends_on: ["SPEC-00"]
     crates: ["mimir-audio"]
-    requirements: ["REQ-AUD-01", "REQ-AUD-02", "REQ-AUD-03", "REQ-AUD-04", "REQ-AUD-05"]
-    acceptance_criteria: ["AC-001", "AC-002", "AC-003", "AC-004", "AC-035"]
+    requirements: ["REQ-AUD-01", "REQ-AUD-02", "REQ-AUD-03", "REQ-AUD-04", "REQ-AUD-05", "REQ-AUD-06", "REQ-AUD-07"]
+    acceptance_criteria: ["AC-001", "AC-002", "AC-003", "AC-004", "AC-035", "AC-052", "AC-053"]
 
   - id: "SPEC-11"
     file: "specs/11-privacy-and-secret-redaction-guard.md"
@@ -92,8 +103,8 @@ specs:
     phase: "mvp"
     depends_on: ["SPEC-00", "SPEC-01"]
     crates: ["mimir-stt"]
-    requirements: ["REQ-STT-01", "REQ-STT-02", "REQ-STT-03", "REQ-STT-04", "REQ-TTS-01"]
-    acceptance_criteria: ["AC-005", "AC-006", "AC-007", "AC-035"]
+    requirements: ["REQ-STT-01", "REQ-STT-02", "REQ-STT-03", "REQ-STT-04", "REQ-STT-05", "REQ-TTS-01"]
+    acceptance_criteria: ["AC-005", "AC-006", "AC-007", "AC-035", "AC-054", "AC-055"]
 
   - id: "SPEC-03"
     file: "specs/03-context-and-mute-awareness.md"
@@ -112,8 +123,8 @@ specs:
     phase: "mvp"
     depends_on: ["SPEC-02", "SPEC-03", "SPEC-11"]
     crates: ["mimir-brain"]
-    requirements: ["REQ-BRN-01", "REQ-BRN-02", "REQ-BRN-03", "REQ-BRN-04", "REQ-BRN-05", "REQ-BRN-06", "REQ-BRN-07"]
-    acceptance_criteria: ["AC-012", "AC-013", "AC-014", "AC-015", "AC-037"]
+    requirements: ["REQ-BRN-01", "REQ-BRN-02", "REQ-BRN-03", "REQ-BRN-04", "REQ-BRN-05", "REQ-BRN-06", "REQ-BRN-07", "REQ-BRN-08"]
+    acceptance_criteria: ["AC-012", "AC-013", "AC-014", "AC-015", "AC-037", "AC-044"]
 
   - id: "SPEC-05"
     file: "specs/05-connectors-and-ambient-retrieval.md"
@@ -142,8 +153,8 @@ specs:
     phase: "mvp"
     depends_on: ["SPEC-00", "SPEC-04", "SPEC-06", "SPEC-10"]
     crates: ["mimir-ui", "mimir-platform", "mimir-app"]
-    requirements: ["REQ-UI-01", "REQ-UI-02", "REQ-UI-03", "REQ-UI-04", "REQ-UI-05", "REQ-UI-06", "REQ-UI-07", "REQ-UI-08"]
-    acceptance_criteria: ["AC-023", "AC-024", "AC-025", "AC-026", "AC-038"]
+    requirements: ["REQ-UI-01", "REQ-UI-02", "REQ-UI-03", "REQ-UI-04", "REQ-UI-05", "REQ-UI-06", "REQ-UI-07", "REQ-UI-08", "REQ-UI-09", "REQ-UI-10", "REQ-UI-11", "REQ-UI-12", "REQ-PLT-01", "REQ-PLT-02"]
+    acceptance_criteria: ["AC-023", "AC-024", "AC-025", "AC-026", "AC-038", "AC-040", "AC-041", "AC-042", "AC-043", "AC-058", "AC-059"]
 
   - id: "SPEC-10"
     file: "specs/10-skills-agents-and-plugin-descriptors.md"
@@ -172,3 +183,13 @@ specs:
     depends_on: ["SPEC-08"]
     crates: ["mimir-harness"]
     requirements: ["REQ-HRN-01", "REQ-HRN-02", "REQ-HRN-03"]
+
+  - id: "SPEC-12"
+    file: "specs/12-evaluation-and-benchmark-harness.md"
+    title: "Evaluation & Benchmark Harness (mimir-eval)"
+    status: "approved"
+    phase: "v1.1"
+    depends_on: ["SPEC-00", "SPEC-01", "SPEC-02", "SPEC-03", "SPEC-04", "SPEC-09", "SPEC-11"]
+    crates: ["mimir-eval"]
+    requirements: ["REQ-EVL-01", "REQ-EVL-02", "REQ-EVL-03", "REQ-EVL-04"]
+    acceptance_criteria: ["AC-050", "AC-051"]

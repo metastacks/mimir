@@ -32,6 +32,7 @@ Turn a continuous stream of raw transcriptions and situational signals into a co
 - `REQ-BRN-05`: Background analysis MUST extract candidate entities, topics, and document references to trigger asynchronous ambient prefetching from `mimir-connectors` (`SPEC-05`) with strict deduplication and cooldowns.
 - `REQ-BRN-06`: Utterances evicted from the Hot Window MUST be compacted into bounded **episodes** (`started_at_ms`, `ended_at_ms`, guarded `summary`, `entities`) and persisted through `MimirStore::record_episode` into the SQLite `episodes` table (`id`, `started_at_ms`, `ended_at_ms`, `summary`, `entities_json`) whenever a `MimirStore` is attached; the most recent compacted episode summaries (bounded to `5`) MUST be re-injected into subsequent ambient prompt windows under an `[EPISODES]` prefix so long conversations retain cold-horizon context at constant prompt cost.
 - `REQ-BRN-07`: All structured ambient passes set `LlmRequest.expect_json = true`; the Gemini provider MUST then set `generationConfig.responseMimeType = "application/json"`, the Ollama provider MUST call `POST {endpoint}/api/chat` with `"stream": false` and `"format": "json"`, and `LlmRouter::with_fallback` MUST degrade offline or failed cloud/local provider calls to the deterministic `LocalHeuristicLlmProvider` without surfacing errors to the user.
+- `REQ-BRN-08` *(v1.1 — Progressive Running Statement Summary & Block Anchoring)*: `mimir-brain` MUST emit `BrainEvent::BlockRefined { block_id, utterance_ids, running_summary: GuardedText, state: BlockRefinementState, revision }` as statements form, self-correct, and settle—powering the top **Tinted Inset** running summary in Zone 2 (`SPEC-07`, `ADR-010`) via Tier-1 fast LLM with deterministic `LocalHeuristicLlmProvider` fallback—and MUST include originating `utterance_ids` on `BrainEvent::InterpretationNote` and `BrainEvent::ContextItemsSurfaced` so the HUD anchors insights and context chips chronologically inside the exact timeline entry they interpret.
 
 ---
 
@@ -155,16 +156,37 @@ pub struct AdhdContextReel {
 As `mimir-brain` processes batches, it emits transparent, human-readable **Interpretation Events** to the UI so you can watch Mimir organize and understand what's happening in real time:
 
 ```rust
+pub enum BlockRefinementState {
+    Forming,
+    Refining,
+    Settled,
+}
+
 pub enum BrainEvent {
     BatchStarted { utterance_ids: Vec<UtteranceId> },
+    /// v1.1 (`REQ-BRN-08`, `ADR-010`): Progressive running summary displayed in the top
+    /// Tinted Inset above a timeline block's transcription; updates cleanly on self-correction.
+    BlockRefined {
+        block_id: String,
+        utterance_ids: Vec<UtteranceId>,
+        running_summary: GuardedText, // Re-sanitized through SpeechGuard (`REQ-GRD-01`)
+        state: BlockRefinementState,
+        revision: u64,
+    },
     InterpretationNote {
         id: EventId,
         timestamp_ms: i64,
-        summary: String,           // e.g., "Topic shifted -> Q3 Budget Spreadsheet"
+        utterance_ids: Vec<UtteranceId>, // v1.1: chronological block anchor
+        summary: String,                 // e.g., "Topic shifted -> Q3 Budget Spreadsheet"
         extracted_entities: Vec<String>,
         triggered_searches: Vec<String>,
     },
     AdhdReelUpdated(AdhdContextReel),
+    ContextItemsSurfaced {
+        topic: String,
+        utterance_ids: Vec<UtteranceId>, // v1.1: chronological block anchor
+        items: Vec<ContextItem>,
+    },
     AssistantStreamDelta { interaction_id: InteractionId, delta_text: String },
     AssistantResponseComplete {
         interaction_id: InteractionId,
