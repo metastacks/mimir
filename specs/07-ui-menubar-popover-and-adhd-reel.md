@@ -183,6 +183,8 @@ Mimir runs continuously for weeks on a laptop that sleeps, wakes, docks, and re-
 
 `KeepAlive = false` is deliberate: quitting Mimir from the tray menu actually stops it, and only a macOS login (or an explicit `mimir` launch) starts it again — Mimir never fights the user for survival.
 
+> **Post-MVP `v1.1` Split Daemon & Event-Driven Lifecycle (`SPEC-08` §5)**: Splits the single-process MVP binary into a headless `< 20 MB` `mimird` daemon (`mimir.sock` Unix-socket IPC) plus an ephemeral attachable HUD client (terminating `WKWebView` helper processes completely when closed) and replaces the 2-second poll tick with native CoreAudio `AudioObjectAddPropertyListenerBlock` and IOKit sleep/wake notifications (`0` idle timer wakeups/sec).
+
 ---
 
 ## 10. Cross-Platform Adaptation (Linux & Android)

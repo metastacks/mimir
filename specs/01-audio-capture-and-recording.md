@@ -146,8 +146,10 @@ pub enum AudioEvent {
 | Operating State | Target CPU (M-series) | Target RAM (Core) | Disk Write Rate |
 |---|---|---|---|
 | Paused (Privacy Off) | `0.0%` (OS stream dropped) | `< 35 MB` | `0 B/s` |
-| Idle Listening (Silence, Popover Closed) | `< 1.5%` (E-cores only) | `< 60 MB` | `0 B/s` (VAD-gated) |
+| Idle Listening (Silence, Popover Closed) | `< 1.5%` MVP (`< 0.2%` E-core in `v1.1`) | `< 60 MB` MVP (`< 20 MB` `mimird` in `v1.1`) | `0 B/s` (VAD-gated) |
 | Active Speech (VAD + Opus + Local STT) | `< 12%` burst (ANE/Metal offloaded) | `< 350 MB` (model loaded) | `~2.5 KB/s` |
+
+> **Post-MVP `v1.1` Power-Gated Cascade (`SPEC-08` §5)**: Evolves idle listening into a 4-stage interrupt-driven funnel — Stage 0 pre-resampler noise floor (`< 200 ns`, skipping `rubato` on silence) → Stage 1 [`earshot`](https://crates.io/crates/earshot) pure-Rust L1-cache micro-VAD (`< 1 µs`, `~8 KiB`) → Stage 2 Apple ANE `SpeechDetector` / `SoundAnalysis` (or `Silero VAD v5` + `sherpa-onnx` KWS) spoken-language gate → Stage 3 on-demand full STT — eliminating the `64 ms` worker polling loop during silence.
 
 ---
 
