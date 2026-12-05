@@ -29,6 +29,8 @@ Mimir is designed to run silently all day on a **MacBook Pro (Apple Silicon)** w
 - `REQ-ARCH-03`: The core runtime MUST be operable headlessly (without a window system or microphone hardware) for deterministic replay testing and agentic harness verification.
 - `REQ-ARCH-04`: Local persistence MUST use an embedded, zero-daemon database (SQLite via `rusqlite` / `sqlx` with WAL mode and FTS5) plus local compressed audio files on disk.
 - `REQ-ARCH-05`: Native desktop GUI toolkits (`dioxus-desktop`, `tray-icon`, `muda`) MUST be feature-gated behind `mimir-ui/desktop-shell` (enabled automatically on `target_os = "macos"` by `mimir-app`) so the full workspace compiles and runs headlessly in Linux CI and WOPR OpenShell sandboxes without GTK/WebKit display dependencies, while shipping a Developer ID signed `Mimir.app` bundle (`macos/Makefile`, `macos/scripts/build-app.sh`) on macOS Apple Silicon.
+- `REQ-IPC-01` *(v1.1 — `ADR-009`)*: Mimir MUST split its runtime into a headless, zero-AppKit/zero-WebKit background daemon (`mimird`, `< 20 MB` idle RSS, E-core `QOS_CLASS_UTILITY`) and an ephemeral attachable tray/HUD/CLI client (`mimir`) communicating via length-prefixed JSON frames of `UiSnapshot`, `MimirEvent`, and `UiCommand` over a `0600` owner-only Unix domain socket (`~/Library/Application Support/ai.mimir.app/mimir.sock`) implemented in a portable `mimir-ipc` crate.
+- `REQ-IPC-02` *(v1.1 — `ADR-009`)*: `mimir-ipc`'s `IpcClientBridge` MUST expose the same `mimir_core::EventBus` subscription/command semantics to `mimir-ui` (hydrating immediately from `UiSnapshot` on attach, gating live telemetry strictly on active attached client count `client_count > 0`, and handling stale-socket cleanup + reconnect backoff), so `mimir-ui` remains completely transport-agnostic.
 
 ---
 
@@ -88,10 +90,12 @@ mimir/
     ├── mimir-skills/             # Claude-style SKILL.md registry, parallel scout fan-out, guarded remember-note
     ├── mimir-connectors/         # Live in-proc GWS OAuth2/Calendar/Drive/Gmail + MCP Streamable HTTP/SSE + FTS5
     ├── mimir-actions/            # Permissioned action runner: open browser/search, open file, prompt box
-    ├── mimir-platform/           # OS adapters: macos (NSPanel, sleep/wake & CoreAudio hot-plug, LaunchAgent)
-    ├── mimir-ui/                 # HudStateModel (portable) + desktop-shell feature (Dioxus HUD + tray-icon/muda)
-    ├── mimir-app/                # Thin binary wiring workspace crates + --headless-check / --background / login item
-    └── mimir-harness/            # 5-gate spec traceability, DAG, scenario replay, security & perf verifier
+    ├── mimir-platform/           # OS adapters: macos (NSPanel, zero-poll CoreAudio/IOKit listeners, LaunchAgent)
+    ├── mimir-ipc/                # (v1.1) Portable 0600 Unix-socket daemon host & EventBus client bridge
+    ├── mimir-ui/                 # HudStateModel (portable) + desktop-shell feature (Dioxus Timeline Rail HUD + tray)
+    ├── mimir-app/                # Thin binaries wiring workspace crates (mimir client/tray + v1.1 headless mimird)
+    ├── mimir-harness/            # 5-gate spec traceability, DAG, scenario replay, security & perf verifier
+    └── mimir-eval/               # (v1.1) Public speech/ESC-50 4-pillar baseline & regression benchmark CLI
 ```
 
 ### Boundary Invariants (Enforced by Harness)
@@ -152,6 +156,8 @@ You have already used both **Dioxus 0.7+** (in `billpay`) and **egui** (in `airj
   - **MVP Meeting Scope**: Focus macOS MVP meeting detection on **Google Meet (Chrome / Brave / Arc) + Google Calendar + Granola**; defer Zoom desktop and Slack/Teams/Safari probes to Post-MVP.
 - **ADR-007 (Claude-Style Verbal Skills & Specialized Sub-Agents — `SPEC-10`)**: Support progressive-disclosure `SKILL.md` skills and scoped sub-agents. Start in MVP with high-level recognized verbal invocations (e.g., *"Mimir, show me..."* opening a local browser tab to Google Search results) plus surfacing matched retrieval/context skills cleanly in the Popover HUD.
 - **ADR-008 (Post-STT Credential, PIN & Spoken-Secret Redaction Chokepoint — `SPEC-11`)**: Enforce a mandatory `< 100 µs` deterministic pure-Rust filter (`aho-corasick` + linear `RegexSet` DFA + spoken-digit normalization) immediately after local STT via an opaque `GuardedText` newtype, scrubbing passwords, PINs, OTPs, payment cards, SSNs, and API keys before any text enters the EventBus, LLMs, search URLs, or SQLite — and automatically unlinking the corresponding `.ogg` disk segment on hit.
+- **ADR-009 (Split `mimird` Headless Daemon & Ephemeral Attachable HUD — `SPEC-00`, `SPEC-08`, `v1.1`)**: Separate the always-on background audio/STT/brain/connector service into a pure-Rust, zero-WebKit `mimird` daemon serving `UiSnapshot` / `MimirEvent` / `UiCommand` over a `0600` Unix domain socket (`mimir-ipc`), so closing the Popover HUD tears down all `WKWebView` XPC helper processes completely (`< 20 MB` idle RSS) without interrupting audio capture or sliding-window memory.
+- **ADR-010 (Option D Timeline Rail + Tinted Running-Summary Inset + Soft De-Blur HUD — `SPEC-07`, `SPEC-04`, `v1.1`)**: Replace Zone 2's segregated bucket lists and IM chat bubbles with a unified chronological **Timeline Rail** (`2 px` color-coded semantic left rail + timestamp gutter) where every spoken block opens with an obvious **Tinted Inset** progressive running summary directly above its prefix-locked live transcription, using **Soft De-Blur** token transitions (`prefers-reduced-motion` compliant) and advancing cleanly down the rail from statement to statement.
 
 ---
 
