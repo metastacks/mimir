@@ -1,0 +1,50 @@
+# Direct-address classification matrix, UNMUTED meeting context — the
+# unmuted_false_interrupt_rate probe. Carrier: both two-speaker clips chained.
+# Per SPEC-03 §5 signal 2, a wake phrase + verbal skill trigger is an explicit
+# invocation "anywhere, muted or not" (the -0.35 unmuted guard only applies
+# without a wake phrase), so both wake-word commands classify DirectToMimir.
+# Plain meeting speech must never trigger anything.
+
+[scenario]
+id = "addressing_unmuted_matrix"
+kind = "addressing"
+description = "Unmuted meeting: wake-word commands act, meeting speech never triggers (false-interrupt probe)"
+context_mode = "InMeetingUnmuted"
+
+[[stream]]
+unit = "clean/two_speakers_en_2.wav"
+gap_ms = 1500
+
+[[stream]]
+unit = "clean/two_speakers_en_1.wav"
+gap_ms = 1000
+
+[[utterance]]
+final_hyp = "can you share the q3 budget sheet in the chat"
+expect = "final"
+expect_addressing = "MeetingSpeech"
+
+[[utterance]]
+final_hyp = "the migration window opens next tuesday"
+expect = "final"
+expect_addressing = "MeetingSpeech"
+
+[[utterance]]
+final_hyp = "hey mimir show me the enablement matrix"
+expect = "final"
+expect_addressing = "DirectToMimir"
+
+[[utterance]]
+final_hyp = "i think we should delay the launch"
+expect = "final"
+expect_addressing = "MeetingSpeech"
+
+[[utterance]]
+final_hyp = "hey mimir catch me up on the panther lake rack"
+expect = "final"
+expect_addressing = "DirectToMimir"
+
+[[utterance]]
+final_hyp = "let's take this offline"
+expect = "final"
+expect_addressing = "MeetingSpeech"

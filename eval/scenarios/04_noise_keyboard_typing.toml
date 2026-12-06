@@ -1,0 +1,13 @@
+# ESC-50 adversarial non-speech: keyboard typing (transient broadband clicks).
+# v1.0 expectation: EnergySpectralVad ZCR-band weighting rejects typing; zero
+# segments reach Stage 3 STT.
+
+[scenario]
+id = "noise_esc50_keyboard_typing"
+kind = "noise"
+description = "ESC-50 keyboard typing: must be rejected before Stage 3 STT"
+context_mode = "SoloAmbient"
+
+[[stream]]
+unit = "noise/esc50_keyboard_typing.wav"
+gap_ms = 300

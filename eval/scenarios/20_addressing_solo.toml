@@ -1,0 +1,79 @@
+# Direct-address classification matrix, solo ambient context. Carrier audio is
+# the 60 s natural-cadence stream; the deterministic replay profile supplies
+# the spoken content of each VAD segment. 6 positives (intentional wake-word
+# commands) and 7 negatives (ambient thoughts) feed direct_address_f1.
+
+[scenario]
+id = "addressing_solo_matrix"
+kind = "addressing"
+description = "Solo ambient: wake-word commands vs ambient thoughts (direct_address_f1)"
+context_mode = "SoloAmbient"
+
+[[stream]]
+unit = "cadence/silero_natural_test.wav"
+gap_ms = 1000
+
+[[utterance]]
+final_hyp = "hey mimir show me the q3 enablement matrix"
+expect = "final"
+expect_addressing = "DirectToMimir"
+
+[[utterance]]
+final_hyp = "i need to buy cat food on the way home"
+expect = "final"
+expect_addressing = "SoloSpeech"
+
+[[utterance]]
+final_hyp = "mimir search for the panther lake qbr"
+expect = "final"
+expect_addressing = "DirectToMimir"
+
+[[utterance]]
+final_hyp = "the panther lake server rack arrives next week"
+expect = "final"
+expect_addressing = "SoloSpeech"
+
+[[utterance]]
+final_hyp = "ok mimir open the obsidian vault"
+expect = "final"
+expect_addressing = "DirectToMimir"
+
+[[utterance]]
+final_hyp = "maybe we should postpone the launch to january"
+expect = "final"
+expect_addressing = "SoloSpeech"
+
+[[utterance]]
+final_hyp = "hey mimir remember that the demo moved to october fifth"
+expect = "final"
+expect_addressing = "DirectToMimir"
+
+[[utterance]]
+final_hyp = "i love this track"
+expect = "final"
+expect_addressing = "SoloSpeech"
+
+[[utterance]]
+final_hyp = "mimir what context do we have on the migration"
+expect = "final"
+expect_addressing = "DirectToMimir"
+
+[[utterance]]
+final_hyp = "let me think about the architecture for a moment"
+expect = "final"
+expect_addressing = "SoloSpeech"
+
+[[utterance]]
+final_hyp = "hey mimir find the budget spreadsheet"
+expect = "final"
+expect_addressing = "DirectToMimir"
+
+[[utterance]]
+final_hyp = "what time is the dentist appointment"
+expect = "final"
+expect_addressing = "SoloSpeech"
+
+[[utterance]]
+final_hyp = "i should call my mother this weekend"
+expect = "final"
+expect_addressing = "SoloSpeech"

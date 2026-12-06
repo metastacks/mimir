@@ -1,0 +1,21 @@
+# Clean speech (jfk phrase 2) mixed with ESC-50 vacuum-cleaner hum at exactly
+# 10 dB SNR (deterministic derived asset). Profile models a noise-induced
+# word substitution ("what" -> "watch") plus partial tail flicker.
+
+[scenario]
+id = "noisy_10db_run_b"
+kind = "noisy_speech"
+description = "jfk phrase 2 at 10 dB SNR over vacuum hum: noisy WER + partial erasure"
+context_mode = "SoloAmbient"
+
+[[stream]]
+unit = "derived/noisy_speech_10db_run_b.wav"
+gap_ms = 1000
+
+[[utterance]]
+gt = "ask not what"
+final_hyp = "ask not watch"
+hyp_onset_clipped = "not watch"
+onset_at_ms = 1096
+partials = ["ask not", "ask not watch", "ask not what", "ask not what"]
+expect = "final"

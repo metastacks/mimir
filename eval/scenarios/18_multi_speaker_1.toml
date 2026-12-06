@@ -1,0 +1,13 @@
+# Clean two-speaker conversation (16 s). No scripted hypotheses (no published
+# ground truth): exercises multi-speaker VAD segmentation; the -22 dB
+# derivative of this clip drives bleed_rejection_rate.
+
+[scenario]
+id = "multi_speaker_two_speakers_en_1"
+kind = "multi_speaker"
+description = "Two-speaker conversation: multi-speaker segmentation detail"
+context_mode = "SoloAmbient"
+
+[[stream]]
+unit = "clean/two_speakers_en_1.wav"
+gap_ms = 1000

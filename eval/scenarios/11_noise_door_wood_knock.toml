@@ -1,0 +1,16 @@
+# ESC-50 adversarial non-speech: door wood knock (low-frequency thump).
+# v1.0 expectation: the energy/VAD cascade leaks at least one knock segment
+# into Stage 3 STT (real baseline signal).
+
+# Replay profile: small ASR models emit "Thank you." on percussive noise.
+segment_hyps = ["thank you"]
+
+[scenario]
+id = "noise_esc50_door_wood_knock"
+kind = "noise"
+description = "ESC-50 door wood knock: v1.0 leaks a segment into Stage 3 STT"
+context_mode = "SoloAmbient"
+
+[[stream]]
+unit = "noise/esc50_door_wood_knock.wav"
+gap_ms = 300

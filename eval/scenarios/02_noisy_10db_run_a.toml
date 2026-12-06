@@ -1,0 +1,21 @@
+# Clean speech (jfk phrase 1) mixed with ESC-50 vacuum-cleaner hum at exactly
+# 10 dB SNR. The deterministic replay profile models noise-induced recognition
+# errors (a singular/plural substitution) and streaming tail flicker.
+
+[scenario]
+id = "noisy_10db_run_a"
+kind = "noisy_speech"
+description = "jfk phrase 1 at 10 dB SNR over vacuum hum: noisy WER + partial erasure"
+context_mode = "SoloAmbient"
+
+[[stream]]
+unit = "derived/noisy_speech_10db_run_a.wav"
+gap_ms = 1000
+
+[[utterance]]
+gt = "and so my fellow americans"
+final_hyp = "and so my fellow american"
+hyp_onset_clipped = "so my fellow american"
+onset_at_ms = 1320
+partials = ["and so", "and so by", "and so my", "and so my fellow", "and so my fellow"]
+expect = "final"

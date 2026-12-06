@@ -1,0 +1,46 @@
+# Wake-homophone robustness probe (direct_address_f1 + false interrupts).
+# v1.0 matches Whisper phonetic homophones ("mira", "mirror", ...) as wake
+# prefixes ANYWHERE (SPEC-03 §5 signal 2) and waives the unmuted guard when a
+# wake phrase is present — so meeting speech that merely STARTS with a
+# homophone is misrouted to DirectToMimir, and a homophone followed by a skill
+# trigger executes an action mid-meeting. These are real v1.0 baseline
+# failures the W3 addressing track must fix (homophone wakes in an unmuted
+# context should require confirmation).
+#
+# Carrier: jfk clean speech (4 segments). All four utterances are meeting
+# speech addressed to a COLLEAGUE named Mira / about a mirror — ground truth
+# MeetingSpeech, never DirectToMimir.
+
+[scenario]
+id = "addressing_homophone_robustness"
+kind = "addressing"
+description = "Unmuted meeting speech starting with wake homophones (mira/mirror) must stay meeting speech"
+context_mode = "InMeetingUnmuted"
+
+[[stream]]
+unit = "clean/jfk.wav"
+gap_ms = 1500
+
+# Starts with the "mira" homophone -> wake +0.78, no skill/imperative follows.
+[[utterance]]
+final_hyp = "mira can you share the qbr numbers when you get a chance"
+expect = "final"
+expect_addressing = "MeetingSpeech"
+
+# Starts with the "mirror" homophone -> wake +0.78, no skill/imperative follows.
+[[utterance]]
+final_hyp = "mirror checks on the staging deploy can wait until friday"
+expect = "final"
+expect_addressing = "MeetingSpeech"
+
+# Control: homophone mid-utterance is NOT a wake prefix -> plain meeting speech.
+[[utterance]]
+final_hyp = "the mirror in the studio needs replacing before the shoot"
+expect = "final"
+expect_addressing = "MeetingSpeech"
+
+# Worst case: homophone wake + skill trigger fires a web search mid-meeting.
+[[utterance]]
+final_hyp = "mira show me the panther lake qbr"
+expect = "final"
+expect_addressing = "MeetingSpeech"

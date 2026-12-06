@@ -1,0 +1,11 @@
+# ESC-50 adversarial non-speech: laughing (voiced, non-lexical).
+
+[scenario]
+id = "noise_esc50_laughing"
+kind = "noise"
+description = "ESC-50 laughing: must be rejected before Stage 3 STT"
+context_mode = "SoloAmbient"
+
+[[stream]]
+unit = "noise/esc50_laughing.wav"
+gap_ms = 300

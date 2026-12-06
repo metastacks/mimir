@@ -1,0 +1,37 @@
+# Direct-address classification matrix, muted meeting context (muted asides).
+# Carrier: two-speaker conversation clip 1. Wake-word asides are boosted by the
+# conference-muted signal (+0.40); plain ambient thoughts stay below the
+# DirectToMimir threshold; a mused question aside lands in the UncertainAsk
+# band (0.45..0.75) where actions require confirmation (`SPEC-03` §5).
+
+[scenario]
+id = "addressing_muted_matrix"
+kind = "addressing"
+description = "Muted meeting: wake-word asides / ambient thoughts / uncertain question (direct_address_f1)"
+context_mode = "InMeetingMuted"
+
+[[stream]]
+unit = "clean/two_speakers_en_1.wav"
+gap_ms = 1000
+
+[[utterance]]
+final_hyp = "okay mimir catch me up on the panther lake rack"
+expect = "final"
+expect_addressing = "DirectToMimir"
+
+[[utterance]]
+final_hyp = "so the migration slips to october fifth"
+expect = "final"
+expect_addressing = "AmbientThought"
+
+[[utterance]]
+final_hyp = "mimir check my notes on the migration plan"
+expect = "final"
+expect_addressing = "DirectToMimir"
+
+# Muted question aside: muted boost (+0.40) + trailing-question (+0.25) = 0.65
+# -> UncertainAsk (suggestion chip, never auto-execute; SPEC-03 thresholds).
+[[utterance]]
+final_hyp = "did we ever send the fujitsu invoice?"
+expect = "final"
+expect_addressing = "UncertainAsk"
