@@ -3210,6 +3210,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "mimir-eval"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "google-workspace",
+ "hex",
+ "hound",
+ "libc",
+ "mimir-actions",
+ "mimir-audio",
+ "mimir-brain",
+ "mimir-connectors",
+ "mimir-context",
+ "mimir-core",
+ "mimir-guard",
+ "mimir-skills",
+ "mimir-stt",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "toml",
+]
+
+[[package]]
 name = "mimir-guard"
 version = "0.1.0"
 dependencies = [
