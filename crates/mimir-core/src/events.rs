@@ -88,6 +88,19 @@ pub enum TranscriptEvent {
     Partial {
         utterance_id: UtteranceId,
         text: GuardedText,
+        /// v1.1 (`REQ-STT-05`): Prefix agreed across consecutive `LocalAgreement-2`
+        /// windows (or native ANE finalized run). Empty when the engine emits
+        /// unstabilized partials (the entire hypothesis then lives in `text`).
+        #[serde(default)]
+        confirmed_prefix: GuardedText,
+        /// v1.1 (`REQ-STT-05`): Mutable trailing hypothesis rendered softer until
+        /// settled. Empty when the engine emits unstabilized partials.
+        #[serde(default)]
+        volatile_tail: GuardedText,
+        /// v1.1 (`REQ-STT-05`): Monotonic per-utterance revision counter for
+        /// deterministic UI diffing (`0` on unstabilized v1.0 engines).
+        #[serde(default)]
+        revision: u64,
         emitted_at_ms: i64,
     },
     Final {
@@ -390,14 +403,44 @@ pub enum SkillEvent {
     },
 }
 
+/// v1.1 (`REQ-BRN-08`, `ADR-010`): Lifecycle of a progressive timeline-block running
+/// summary as the statement forms, self-corrects, and settles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BlockRefinementState {
+    /// The block just opened; first-pass summary is being synthesized.
+    Forming,
+    /// Mid-thought self-correction detected; the summary is being rewritten.
+    Refining,
+    /// The statement closed and the final summary is locked.
+    Settled,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum BrainEvent {
     BatchStarted {
         utterance_ids: Vec<UtteranceId>,
     },
+    /// v1.1 (`REQ-BRN-08`, `ADR-010`): Progressive running summary displayed in the
+    /// top Tinted Inset above a timeline block's transcription; updates cleanly on
+    /// mid-thought self-correction as the statement forms, refines, and settles.
+    BlockRefined {
+        block_id: String,
+        /// Chronological anchor: the utterances coalesced into this timeline block.
+        utterance_ids: Vec<UtteranceId>,
+        /// Re-sanitized through `SpeechGuard` (`REQ-GRD-01`) running summary.
+        running_summary: GuardedText,
+        state: BlockRefinementState,
+        /// Monotonic per-block revision counter for deterministic UI diffing.
+        revision: u64,
+    },
     InterpretationNote {
         id: EventId,
         timestamp_ms: i64,
+        /// v1.1 (`REQ-BRN-08`): Chronological block anchor — the utterances this
+        /// note interprets, so the HUD anchors the insight inside the exact
+        /// timeline entry it originated from.
+        #[serde(default)]
+        utterance_ids: Vec<UtteranceId>,
         summary: String,
         extracted_entities: Vec<String>,
         triggered_searches: Vec<String>,
@@ -405,6 +448,10 @@ pub enum BrainEvent {
     AdhdReelUpdated(AdhdContextReel),
     ContextItemsSurfaced {
         topic: String,
+        /// v1.1 (`REQ-BRN-08`): Chronological block anchor — the utterances whose
+        /// mention surfaced these context cards inside their originating block.
+        #[serde(default)]
+        utterance_ids: Vec<UtteranceId>,
         items: Vec<ContextItem>,
     },
     AssistantStreamDelta {
@@ -462,6 +509,81 @@ pub enum UiCommand {
     QuitApp,
 }
 
+/// v1.1 (`ADR-009`, `REQ-IPC-01`, `REQ-ARCH-02`): One row of the bounded live
+/// transcript carried inside a [`UiSnapshot`]. Mirrors the HUD's row model while
+/// staying portable (no UI framework types) and guarded at the type level.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TranscriptRowSnapshot {
+    pub utterance_id: UtteranceId,
+    /// Speaker badge label (e.g., `You [Muted]`, `You [Meeting]`, `Mimir`).
+    pub badge: String,
+    /// Guarded finalized/partial text — raw STT strings can never appear here.
+    pub text: GuardedText,
+    pub is_partial: bool,
+}
+
+/// v1.1 (`ADR-009`): A surfaced skill ribbon entry inside a [`UiSnapshot`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillPillSnapshot {
+    pub skill_id: String,
+    pub summary: String,
+}
+
+/// v1.1 (`ADR-009`, `REQ-IPC-01`, `REQ-ARCH-02`): Full-fidelity, serializable UI
+/// state served by the `mimird` daemon over `mimir.sock` so a newly attached
+/// tray/HUD/CLI client hydrates instantly without replaying event history.
+///
+/// Built exclusively from `GuardedText`/guarded events — it crosses a process
+/// boundary, so it must never carry raw unscreened STT strings (`REQ-GRD-01`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct UiSnapshot {
+    /// Monotonic snapshot revision, bumped on every applied state change.
+    pub revision: u64,
+    pub updated_at_ms: i64,
+    pub menu_bar_state: MenuBarState,
+    pub privacy_paused: bool,
+    pub is_speech_active: bool,
+    pub active_mic_name: String,
+    pub context: SituationalContext,
+    pub adhd_reel: AdhdContextReel,
+    /// Bounded most-recent transcript rows (oldest first).
+    pub transcript_rows: Vec<TranscriptRowSnapshot>,
+    /// Bounded recent interpretation feed lines (oldest first).
+    pub interpretations: Vec<String>,
+    /// Bounded recent surfaced context cards.
+    pub context_cards: Vec<ContextItem>,
+    /// Bounded recent skill ribbons.
+    pub skill_pills: Vec<SkillPillSnapshot>,
+    /// Bounded recent assistant reply renderings.
+    pub assistant_replies: Vec<String>,
+    /// Bounded recent guard shield notices (already redaction-safe labels).
+    pub shield_notices: Vec<String>,
+    /// Active in-line / floating prompt awaiting user resolution, if any.
+    pub active_prompt: Option<UserPromptRequest>,
+}
+
+impl Default for UiSnapshot {
+    fn default() -> Self {
+        Self {
+            revision: 0,
+            updated_at_ms: 0,
+            menu_bar_state: MenuBarState::IdleListening,
+            privacy_paused: false,
+            is_speech_active: false,
+            active_mic_name: "Default Microphone".to_string(),
+            context: SituationalContext::default(),
+            adhd_reel: AdhdContextReel::default(),
+            transcript_rows: Vec::new(),
+            interpretations: Vec::new(),
+            context_cards: Vec::new(),
+            skill_pills: Vec::new(),
+            assistant_replies: Vec::new(),
+            shield_notices: Vec::new(),
+            active_prompt: None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum MimirEvent {
     Audio(AudioEvent),
@@ -477,4 +599,115 @@ pub enum MimirEvent {
     },
     MenuBarChanged(MenuBarState),
     Ui(UiCommand),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// v1.0 wire-format `TranscriptEvent::Partial` JSON (no `v1.1` fields) must
+    /// deserialize into the extended variant via `#[serde(default)]` — 100%
+    /// backward compatibility (`SPEC-12`, Track `E0`).
+    #[test]
+    fn partial_deserializes_v1_0_wire_format() {
+        let legacy = serde_json::json!({
+            "Partial": {
+                "utterance_id": UtteranceId::new().as_str(),
+                "text": { "sanitized": "Mimir, show me the Q3 sheet.", "redactions": [] },
+                "emitted_at_ms": 1_000
+            }
+        });
+        let evt: TranscriptEvent =
+            serde_json::from_value(legacy).expect("legacy v1.0 Partial JSON must deserialize");
+        let TranscriptEvent::Partial {
+            confirmed_prefix,
+            volatile_tail,
+            revision,
+            text,
+            ..
+        } = evt
+        else {
+            panic!("expected Partial");
+        };
+        assert_eq!(text.as_str(), "Mimir, show me the Q3 sheet.");
+        assert_eq!(confirmed_prefix.as_str(), "");
+        assert_eq!(volatile_tail.as_str(), "");
+        assert_eq!(revision, 0);
+    }
+
+    /// v1.0 wire-format `BrainEvent::InterpretationNote` / `ContextItemsSurfaced`
+    /// (no `utterance_ids`) must deserialize with an empty anchor.
+    #[test]
+    fn brain_events_deserialize_v1_0_wire_format() {
+        let legacy_note = serde_json::json!({
+            "InterpretationNote": {
+                "id": EventId::new().as_str(),
+                "timestamp_ms": 1_000,
+                "summary": "Topic shifted -> Q3 Budget Spreadsheet",
+                "extracted_entities": ["Panther Lake"],
+                "triggered_searches": []
+            }
+        });
+        let note: BrainEvent =
+            serde_json::from_value(legacy_note).expect("legacy v1.0 InterpretationNote JSON");
+        match note {
+            BrainEvent::InterpretationNote {
+                utterance_ids,
+                summary,
+                ..
+            } => {
+                assert!(utterance_ids.is_empty());
+                assert_eq!(summary, "Topic shifted -> Q3 Budget Spreadsheet");
+            }
+            other => panic!("expected InterpretationNote, got {other:?}"),
+        }
+
+        let legacy_ctx = serde_json::json!({
+            "ContextItemsSurfaced": {
+                "topic": "Panther Lake QBR",
+                "items": []
+            }
+        });
+        let ctx: BrainEvent =
+            serde_json::from_value(legacy_ctx).expect("legacy v1.0 ContextItemsSurfaced JSON");
+        match ctx {
+            BrainEvent::ContextItemsSurfaced { utterance_ids, .. } => {
+                assert!(utterance_ids.is_empty());
+            }
+            other => panic!("expected ContextItemsSurfaced, got {other:?}"),
+        }
+    }
+
+    /// The `v1.1` `BlockRefined` event round-trips with its guarded summary and
+    /// monotonic state machine.
+    #[test]
+    fn block_refined_round_trips() {
+        let ev = BrainEvent::BlockRefined {
+            block_id: "blk-1".to_string(),
+            utterance_ids: vec![UtteranceId::new()],
+            running_summary: GuardedText::__new_from_speech_guard(
+                "Pushing the demo to October 5th".to_string(),
+                Vec::new(),
+            ),
+            state: BlockRefinementState::Refining,
+            revision: 3,
+        };
+        let json = serde_json::to_string(&ev).expect("serialize BlockRefined");
+        let back: BrainEvent = serde_json::from_str(&json).expect("deserialize BlockRefined");
+        assert_eq!(back, ev);
+        assert_ne!(BlockRefinementState::Forming, BlockRefinementState::Settled);
+    }
+
+    /// `UiSnapshot` (the `v1.1` `mimird` hydration frame) round-trips through JSON
+    /// and defaults to a coherent idle state.
+    #[test]
+    fn ui_snapshot_round_trips_and_defaults() {
+        let snap = UiSnapshot::default();
+        assert_eq!(snap.menu_bar_state, MenuBarState::IdleListening);
+        assert!(snap.transcript_rows.is_empty());
+        assert!(!snap.privacy_paused);
+        let json = serde_json::to_string(&snap).expect("serialize UiSnapshot");
+        let back: UiSnapshot = serde_json::from_str(&json).expect("deserialize UiSnapshot");
+        assert_eq!(back, snap);
+    }
 }

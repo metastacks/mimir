@@ -8,8 +8,9 @@
 use anyhow::{bail, Result};
 use async_trait::async_trait;
 use mimir_core::{
-    DiscardReason, EventBus, GuardEvent, MimirEvent, MimirStore, RawSttOutput, SituationalContext,
-    SttEngine, TranscriptEvent, TtsEngine, UtteranceId, WordTiming, is_tts_allowed,
+    DiscardReason, EventBus, GuardEvent, GuardedText, MimirEvent, MimirStore, RawSttOutput,
+    SituationalContext, SttEngine, TranscriptEvent, TtsEngine, UtteranceId, WordTiming,
+    is_tts_allowed,
 };
 use mimir_guard::SpeechGuard;
 use sha2::{Digest, Sha256};
@@ -129,6 +130,11 @@ impl SttCoordinator {
         let evt = TranscriptEvent::Partial {
             utterance_id: utterance_id.clone(),
             text: verdict.text,
+            // v1.0 emits unstabilized partials: the full hypothesis lives in `text`
+            // and the `LocalAgreement-2` fields stay empty (`REQ-STT-05`, `SPEC-02`).
+            confirmed_prefix: GuardedText::default(),
+            volatile_tail: GuardedText::default(),
+            revision: 0,
             emitted_at_ms: now_ms,
         };
         self.bus.publish(MimirEvent::Transcript(evt.clone()));
