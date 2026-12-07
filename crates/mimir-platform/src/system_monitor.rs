@@ -4,6 +4,13 @@
 //! This module detects both transitions from a cheap periodic tick so the audio worker
 //! can cleanly re-attach the desired microphone without any user interaction. All logic
 //! is pure and portable — the unit tests below run identically on Linux and macOS.
+//!
+//! `v1.1` note (`REQ-PLT-01`, `AC-058`): the headless `mimird` daemon replaces this
+//! 2-second periodic tick with the interrupt-driven
+//! [`PlatformEventStream`](crate::PlatformEventStream) backed by native CoreAudio
+//! property listeners and IOKit sleep/wake notifications on macOS (and a
+//! deterministic channel-driven backend elsewhere), reusing the same
+//! [`SystemMonitorEvent`] contract and the [`diff_input_device_uids`] helper below.
 
 use std::collections::BTreeSet;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -44,7 +51,27 @@ impl DeviceTopologyChange {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SystemMonitorEvent {
     PowerLifecycle(PowerLifecycleEvent),
+    /// Input device topology change. An **empty** `DeviceTopologyChange` (no
+    /// added/removed UIDs) is emitted by the interrupt-driven
+    /// [`PlatformEventStream`](crate::PlatformEventStream) when the system
+    /// *default input device* changed without a topology delta — a pure
+    /// "re-reconcile the microphone now" nudge for the audio worker.
     DeviceTopology(DeviceTopologyChange),
+}
+
+/// Diffs two hardware input device UID sets into a [`DeviceTopologyChange`]
+/// (`added_uids` / `removed_uids` are sorted and duplicate-free). Shared by the
+/// periodic [`SystemPowerAndDeviceMonitor::observe`] tick and the interrupt-driven
+/// native OS callbacks of [`PlatformEventStream`](crate::PlatformEventStream)
+/// (`REQ-PLT-01`), so both backends compute identical topology deltas.
+pub fn diff_input_device_uids(
+    previous: &BTreeSet<String>,
+    current: &BTreeSet<String>,
+) -> DeviceTopologyChange {
+    DeviceTopologyChange {
+        added_uids: current.difference(previous).cloned().collect(),
+        removed_uids: previous.difference(current).cloned().collect(),
+    }
 }
 
 /// Detects macOS sleep/wake transitions and hardware input device hot-plug events
@@ -121,10 +148,7 @@ impl SystemPowerAndDeviceMonitor {
         // Input topology: diff the device UID set against the previous tick.
         let current_uids: BTreeSet<String> = device_uids.iter().cloned().collect();
         if let Some(prev_uids) = &self.last_device_uids {
-            let change = DeviceTopologyChange {
-                added_uids: current_uids.difference(prev_uids).cloned().collect(),
-                removed_uids: prev_uids.difference(&current_uids).cloned().collect(),
-            };
+            let change = diff_input_device_uids(prev_uids, &current_uids);
             if !change.is_empty() {
                 events.push(SystemMonitorEvent::DeviceTopology(change));
             }
@@ -288,5 +312,30 @@ mod tests {
         let devs = uids(&[MIC_BOOK]);
         assert!(mon.tick(&devs).is_empty());
         assert!(mon.tick(&devs).is_empty());
+    }
+
+    #[test]
+    fn diff_input_device_uids_is_sorted_and_minimal() {
+        let prev: BTreeSet<String> = uids(&[MIC_BOOK, MIC_OBSBOT])
+            .into_iter()
+            .chain(std::iter::once("Yeti USB".to_string()))
+            .collect();
+        let cur: BTreeSet<String> = uids(&[MIC_BOOK, "AirPods Pro", "Yeti USB"])
+            .into_iter()
+            .collect();
+        let change = diff_input_device_uids(&prev, &cur);
+        assert_eq!(
+            change,
+            DeviceTopologyChange {
+                added_uids: vec!["AirPods Pro".to_string()],
+                removed_uids: vec![MIC_OBSBOT.to_string()],
+            }
+        );
+
+        // Identical sets (in any enumeration order) produce an empty diff.
+        let same: BTreeSet<String> = uids(&["Yeti USB", MIC_OBSBOT, MIC_BOOK])
+            .into_iter()
+            .collect();
+        assert!(diff_input_device_uids(&same, &prev).is_empty());
     }
 }
