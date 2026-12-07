@@ -65,6 +65,19 @@ impl GuardedText {
     }
 }
 
+/// v1.1 (`SPEC-12`, Track `E0`): The empty guarded string — the serde default for
+/// optional `v1.1` contract fields (`confirmed_prefix` / `volatile_tail`) so legacy
+/// `v1.0` wire-format JSON keeps deserializing. An empty string can never leak a
+/// secret, so this default is safe by construction.
+impl Default for GuardedText {
+    fn default() -> Self {
+        Self {
+            sanitized: String::new(),
+            redactions: Vec::new(),
+        }
+    }
+}
+
 impl fmt::Display for GuardedText {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.sanitized)

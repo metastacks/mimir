@@ -1,0 +1,13 @@
+# ESC-50 adversarial non-speech: vacuum cleaner (steady HVAC-like hum).
+# v1.0 expectation: ZCR-band weighting caps steady broadband noise at 0.25
+# speech probability, so no segment reaches Stage 3 STT.
+
+[scenario]
+id = "noise_esc50_vacuum_cleaner"
+kind = "noise"
+description = "ESC-50 vacuum cleaner / HVAC hum: must be rejected before Stage 3 STT"
+context_mode = "SoloAmbient"
+
+[[stream]]
+unit = "noise/esc50_vacuum_cleaner.wav"
+gap_ms = 300

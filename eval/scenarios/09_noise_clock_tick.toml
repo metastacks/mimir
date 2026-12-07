@@ -1,0 +1,11 @@
+# ESC-50 adversarial non-speech: clock tick (periodic short transient).
+
+[scenario]
+id = "noise_esc50_clock_tick"
+kind = "noise"
+description = "ESC-50 clock tick: must be rejected before Stage 3 STT"
+context_mode = "SoloAmbient"
+
+[[stream]]
+unit = "noise/esc50_clock_tick.wav"
+gap_ms = 300

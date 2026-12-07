@@ -1,0 +1,18 @@
+# ESC-50 adversarial non-speech: church bells — the curated melodic/tonal
+# stand-in for the steady-music adversarial case (ESC-50 ships no literal
+# `music` class; documented in eval/corpus_manifest.toml).
+# v1.0 expectation: harmonic tonal content leaks segments into Stage 3 STT.
+
+# Replay profile: "thank you for watching" is caught by the hallucination
+# filter; bare "you" on a multi-second segment survives it.
+segment_hyps = ["thank you for watching", "you", "thank you for watching"]
+
+[scenario]
+id = "noise_esc50_church_bells"
+kind = "noise"
+description = "ESC-50 church bells (music-like): v1.0 leaks segments into Stage 3 STT"
+context_mode = "SoloAmbient"
+
+[[stream]]
+unit = "noise/esc50_church_bells.wav"
+gap_ms = 300

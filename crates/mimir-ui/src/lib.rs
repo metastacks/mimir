@@ -1175,6 +1175,9 @@ mod tests {
         hud.apply_event(MimirEvent::Transcript(TranscriptEvent::Partial {
             utterance_id: uid.clone(),
             text: partial_gt,
+            confirmed_prefix: GuardedText::default(),
+            volatile_tail: GuardedText::default(),
+            revision: 0,
             emitted_at_ms: 100,
         }));
         assert_eq!(hud.utterances.len(), 1);

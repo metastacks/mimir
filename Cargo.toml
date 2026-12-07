@@ -14,6 +14,7 @@ members = [
     "crates/mimir-ui",
     "crates/mimir-app",
     "crates/mimir-harness",
+    "crates/mimir-eval",
 ]
 
 [workspace.package]
@@ -53,6 +54,7 @@ rubato = "0.16"
 opus = "0.3"
 ogg = "0.9"
 hound = "3.5"
+libc = "0.2"
 open = "5"
 dioxus = { version = "0.7.9", default-features = false, features = ["desktop", "launch", "macro", "html", "signals", "hooks"] }
 

@@ -1,0 +1,15 @@
+# 60 s of deterministic synthetic room tone at ~-58 dBFS RMS, 48 kHz — drives
+# the full production steady-silence path (StreamingResampler 48k->16k ->
+# EnergySpectralVad -> pre-roll maintenance) with the UI hidden (headless
+# daemon condition), measuring silence_cpu_us_per_sec and
+# idle_timer_wakeups_per_min.
+
+[scenario]
+id = "silence_room_tone_60s"
+kind = "silence"
+description = "60 s 48 kHz room tone: silence CPU per second + idle timer wakeups"
+context_mode = "SoloAmbient"
+
+[[stream]]
+unit = "derived/silence_room_tone_60s_48k.wav"
+gap_ms = 0

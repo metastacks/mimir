@@ -1,0 +1,19 @@
+# ESC-50 adversarial non-speech: breathing (sustained vocal-tract noise).
+# v1.0 expectation: the energy/VAD cascade LEAKS breathing into Stage 3 STT
+# segments (real baseline signal the W1 4-stage cascade must eliminate).
+
+# Deterministic replay profile of what a small streaming ASR model emits on
+# breath noise: classic silence hallucinations, several of which survive the
+# v1.0 hallucination filter ("you" on segments >= 700 ms; "thank you" alone is
+# not in the filter list).
+segment_hyps = ["you", "thank you", "mm", "thank you"]
+
+[scenario]
+id = "noise_esc50_breathing"
+kind = "noise"
+description = "ESC-50 breathing: v1.0 leaks segments into Stage 3 STT"
+context_mode = "SoloAmbient"
+
+[[stream]]
+unit = "noise/esc50_breathing.wav"
+gap_ms = 300

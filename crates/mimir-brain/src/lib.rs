@@ -685,6 +685,7 @@ impl SlidingWindowBrain {
             self.bus.publish(MimirEvent::Brain(BrainEvent::InterpretationNote {
                 id: EventId::new(),
                 timestamp_ms: now_ms,
+                utterance_ids: Vec::new(),
                 summary: format!("Topic -> {}", reel.right_now),
                 extracted_entities: parsed.entities,
                 triggered_searches: queries_to_prefetch.clone(),
@@ -700,6 +701,7 @@ impl SlidingWindowBrain {
                 self.bus
                     .publish(MimirEvent::Brain(BrainEvent::ContextItemsSurfaced {
                         topic: q,
+                        utterance_ids: Vec::new(),
                         items,
                     }));
             }
@@ -726,6 +728,7 @@ impl SlidingWindowBrain {
                 self.bus
                     .publish(MimirEvent::Brain(BrainEvent::ContextItemsSurfaced {
                         topic: guarded_text.as_str().to_string(),
+                        utterance_ids: Vec::new(),
                         items,
                     }));
             }

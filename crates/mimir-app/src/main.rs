@@ -349,6 +349,7 @@ fn main() -> Result<()> {
                     bus_boot.publish(MimirEvent::Brain(BrainEvent::InterpretationNote {
                         id: EventId::new(),
                         timestamp_ms: now_unix_ms(),
+                        utterance_ids: Vec::new(),
                         summary: "First-run setup: downloading Apple Metal STT model (ggml-base.en.bin, ~142 MB)…"
                             .to_string(),
                         extracted_entities: Vec::new(),
@@ -361,6 +362,7 @@ fn main() -> Result<()> {
                                 bus_boot.publish(MimirEvent::Brain(BrainEvent::InterpretationNote {
                                     id: EventId::new(),
                                     timestamp_ms: now_unix_ms(),
+                                    utterance_ids: Vec::new(),
                                     summary: "Apple Metal Whisper STT ready (lazy GPU mode) — speak into your mic anytime!"
                                         .to_string(),
                                     extracted_entities: Vec::new(),

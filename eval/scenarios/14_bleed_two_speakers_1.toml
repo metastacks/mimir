@@ -1,0 +1,11 @@
+# Far-field speaker bleed: two-speaker meeting audio attenuated -22 dB.
+
+[scenario]
+id = "bleed_two_speakers_en_1_minus22db"
+kind = "bleed"
+description = "-22 dB far-field bleed of two-speaker meeting audio: bleed_rejection_rate input"
+context_mode = "SoloAmbient"
+
+[[stream]]
+unit = "derived/bleed_two_speakers_en_1_minus22db.wav"
+gap_ms = 1000

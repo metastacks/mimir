@@ -1,0 +1,44 @@
+# Context topic/entity recall (context_topic_entity_recall). Ambient
+# utterances rich in named entities; the brain warm window is force-flushed
+# after each utterance so InterpretationNote entities, the ADHD context reel,
+# and surfaced context cards are all measured from real pipeline events.
+
+gt_entities = [
+  "Elena",
+  "Rivera",
+  "Panther",
+  "Lake",
+  "October",
+  "Marcus",
+  "Fujitsu",
+  "Friday",
+  "Lyon",
+  "December",
+]
+
+[scenario]
+id = "context_recall_entities"
+kind = "context_recall"
+description = "Named-entity recall in InterpretationNote / ADHD reel / context cards"
+context_mode = "SoloAmbient"
+flush_per_utterance = true
+
+[[stream]]
+unit = "clean/two_speakers_en_1.wav"
+gap_ms = 1000
+
+[[utterance]]
+final_hyp = "I spoke with Elena about the Rivera contract today"
+expect = "final"
+
+[[utterance]]
+final_hyp = "the Panther Lake migration starts in October"
+expect = "final"
+
+[[utterance]]
+final_hyp = "Marcus wants the Fujitsu invoice paid by Friday"
+expect = "final"
+
+[[utterance]]
+final_hyp = "we should book the Lyon offsite before December"
+expect = "final"

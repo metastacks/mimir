@@ -651,6 +651,7 @@ impl SkillRunner {
             self.bus
                 .publish(MimirEvent::Brain(BrainEvent::ContextItemsSurfaced {
                     topic: raw_query.to_string(),
+                    utterance_ids: Vec::new(),
                     items: items.clone(),
                 }));
         }
@@ -695,6 +696,7 @@ impl SkillRunner {
             .publish(MimirEvent::Brain(BrainEvent::InterpretationNote {
                 id: EventId::new(),
                 timestamp_ms: now_ms,
+                utterance_ids: Vec::new(),
                 summary: summary.clone(),
                 extracted_entities: Vec::new(),
                 triggered_searches: Vec::new(),
@@ -1240,7 +1242,7 @@ mod tests {
         // The scout sub-agent surfaced its own cards as BrainEvent::ContextItemsSurfaced.
         let mut surfaced_events = 0;
         while let Ok(ev) = rx.try_recv() {
-            if let MimirEvent::Brain(BrainEvent::ContextItemsSurfaced { topic, items: ev_items }) = ev {
+            if let MimirEvent::Brain(BrainEvent::ContextItemsSurfaced { topic, items: ev_items, .. }) = ev {
                 surfaced_events += 1;
                 assert_eq!(topic, "the Panther Lake server rack");
                 assert_eq!(

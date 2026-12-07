@@ -1,0 +1,11 @@
+# ESC-50 adversarial non-speech: mouse click (isolated transient).
+
+[scenario]
+id = "noise_esc50_mouse_click"
+kind = "noise"
+description = "ESC-50 mouse click: must be rejected before Stage 3 STT"
+context_mode = "SoloAmbient"
+
+[[stream]]
+unit = "noise/esc50_mouse_click.wav"
+gap_ms = 300

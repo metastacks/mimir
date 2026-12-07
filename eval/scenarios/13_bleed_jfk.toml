@@ -1,0 +1,13 @@
+# Far-field speaker bleed: clean reference speech attenuated -22 dB.
+# v1.0 expectation: partial leak (the loudest bleed clip still segments),
+# giving bleed_rejection_rate real headroom for the W1 cascade.
+
+[scenario]
+id = "bleed_jfk_minus22db"
+kind = "bleed"
+description = "-22 dB far-field bleed of clean speech: bleed_rejection_rate input"
+context_mode = "SoloAmbient"
+
+[[stream]]
+unit = "derived/bleed_jfk_minus22db.wav"
+gap_ms = 1000

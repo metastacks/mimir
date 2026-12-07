@@ -1,0 +1,12 @@
+# Clean two-speaker conversation (34 s). No scripted hypotheses: exercises
+# multi-speaker VAD segmentation including the 30 s max-utterance bound.
+
+[scenario]
+id = "multi_speaker_two_speakers_en_2"
+kind = "multi_speaker"
+description = "Long two-speaker conversation: multi-speaker segmentation detail"
+context_mode = "SoloAmbient"
+
+[[stream]]
+unit = "clean/two_speakers_en_2.wav"
+gap_ms = 1000

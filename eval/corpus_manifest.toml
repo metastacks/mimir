@@ -1,0 +1,202 @@
+# Mimir Evaluation Corpus Manifest (`SPEC-12`, `REQ-EVL-01`, `AC-050`)
+#
+# Compact (<= 30 MB downloaded), 100% SHA-256-pinned public evaluation corpus,
+# hosted exclusively on WOPR-egress-compatible GitHub origins
+# (`github.com`, `raw.githubusercontent.com`, `*.githubusercontent.com`).
+#
+# Spans:
+#   * clean reference speech            — ggml-org/whisper.cpp + k2-fsa/sherpa-onnx
+#   * multi-speaker / speaker-bleed     — k2-fsa/sherpa-onnx two-speaker clips
+#   * natural pause/workday cadence     — snakers4/silero-vad natural test stream
+#   * curated adversarial non-speech    — karolpiczak/ESC-50
+#
+# `scripts/fetch-eval-corpus.py` materializes this manifest into
+# `/tmp/mimir-eval-corpus` (downloads verified against `sha256`, then
+# deterministic locally-derived assets) and writes `_corpus_index.json`
+# recording the digest of every file for `mimir-eval` integrity checks.
+#
+# NOTE (ESC-50 `music`): ESC-50 ships no literal `music` class; `church_bells`
+# is the closest curated melodic/tonal non-speech category and stands in for
+# the steady-music adversarial case named in `REQ-EVL-01`.
+
+schema_version = 1
+corpus_id = "mimir-eval-corpus-v1"
+max_downloaded_bytes = 31457280 # 30 MiB hard budget (REQ-EVL-01)
+
+# ---------------------------------------------------------------- downloads --
+
+[[files]]
+path = "clean/jfk.wav"
+category = "clean_speech"
+description = "Clean single-speaker reference speech (JFK inauguration, 16 kHz mono, 11 s) — commit-pinned ggml-org/whisper.cpp sample"
+source_repo = "ggml-org/whisper.cpp"
+url = "https://raw.githubusercontent.com/ggml-org/whisper.cpp/197887742188b0ca0368e350b6815e57a80e1375/samples/jfk.wav"
+sha256 = "59dfb9a4acb36fe2a2affc14bacbee2920ff435cb13cc314a08c13f66ba7860e"
+bytes = 352078
+
+[[files]]
+path = "clean/two_speakers_en_1.wav"
+category = "multi_speaker"
+description = "Two English speakers in conversation (16 kHz mono, 16 s) — k2-fsa/sherpa-onnx speaker-segmentation release asset"
+source_repo = "k2-fsa/sherpa-onnx"
+url = "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-segmentation-models/1-two-speakers-en.wav"
+sha256 = "f1c877dc01595e28be7147bf2fe38e5268147a868bf3fdb5c37b97f5940e21f3"
+bytes = 512044
+
+[[files]]
+path = "clean/two_speakers_en_2.wav"
+category = "multi_speaker"
+description = "Two English speakers in conversation (16 kHz mono, 34 s) — k2-fsa/sherpa-onnx speaker-segmentation release asset"
+source_repo = "k2-fsa/sherpa-onnx"
+url = "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-segmentation-models/2-two-speakers-en.wav"
+sha256 = "ee9c33d34e8f0fda4b78277f609944a1565aa16e6e2146f4cb8f0efb0d70030b"
+bytes = 1088078
+
+[[files]]
+path = "cadence/silero_natural_test.wav"
+category = "natural_cadence"
+description = "Natural speech-with-pauses workday-cadence stream (16 kHz mono, 60 s) — commit-pinned snakers4/silero-vad test fixture"
+source_repo = "snakers4/silero-vad"
+url = "https://raw.githubusercontent.com/snakers4/silero-vad/446da2ad95fc90d67a3b12e12ea3f5410b9b3ec4/tests/data/test.wav"
+sha256 = "89f17d9c94c4b31eb320f424628bcbc920abaddbee6e2760fd868bfb1d9a2e47"
+bytes = 1920044
+
+[[files]]
+path = "noise/esc50_keyboard_typing.wav"
+category = "adversarial_noise"
+description = "ESC-50 keyboard typing (44.1 kHz mono, 5 s) — commit-pinned karolpiczak/ESC-50 clip 1-137-A-32"
+source_repo = "karolpiczak/ESC-50"
+url = "https://raw.githubusercontent.com/karolpiczak/ESC-50/33c8ce9eb2cf0b1c2f8bcf322eb349b6be34dbb6/audio/1-137-A-32.wav"
+sha256 = "d68e4716f74f073be8f78f5fe8e45daf7c09b0ec0575b21f57989d803536abb3"
+bytes = 441044
+
+[[files]]
+path = "noise/esc50_mouse_click.wav"
+category = "adversarial_noise"
+description = "ESC-50 mouse click (44.1 kHz mono, 5 s) — commit-pinned karolpiczak/ESC-50 clip 1-118206-A-31"
+source_repo = "karolpiczak/ESC-50"
+url = "https://raw.githubusercontent.com/karolpiczak/ESC-50/33c8ce9eb2cf0b1c2f8bcf322eb349b6be34dbb6/audio/1-118206-A-31.wav"
+sha256 = "4461fa26f119749f99a4762be421d0d64e774960be7eef9780812d48580e48fb"
+bytes = 441044
+
+[[files]]
+path = "noise/esc50_coughing.wav"
+category = "adversarial_noise"
+description = "ESC-50 coughing (44.1 kHz mono, 5 s) — commit-pinned karolpiczak/ESC-50 clip 1-19111-A-24"
+source_repo = "karolpiczak/ESC-50"
+url = "https://raw.githubusercontent.com/karolpiczak/ESC-50/33c8ce9eb2cf0b1c2f8bcf322eb349b6be34dbb6/audio/1-19111-A-24.wav"
+sha256 = "ab2afe6d0ee0de5edc1f0107448077919c6ac94dcf59243497e6fcb333685438"
+bytes = 441044
+
+[[files]]
+path = "noise/esc50_laughing.wav"
+category = "adversarial_noise"
+description = "ESC-50 laughing (44.1 kHz mono, 5 s) — commit-pinned karolpiczak/ESC-50 clip 1-1791-A-26"
+source_repo = "karolpiczak/ESC-50"
+url = "https://raw.githubusercontent.com/karolpiczak/ESC-50/33c8ce9eb2cf0b1c2f8bcf322eb349b6be34dbb6/audio/1-1791-A-26.wav"
+sha256 = "dc6cd665f3d20eed6089d9593a2b776104d8671c57ce6c48e6be030c75a53643"
+bytes = 441044
+
+[[files]]
+path = "noise/esc50_breathing.wav"
+category = "adversarial_noise"
+description = "ESC-50 breathing (44.1 kHz mono, 5 s) — commit-pinned karolpiczak/ESC-50 clip 1-18631-A-23"
+source_repo = "karolpiczak/ESC-50"
+url = "https://raw.githubusercontent.com/karolpiczak/ESC-50/33c8ce9eb2cf0b1c2f8bcf322eb349b6be34dbb6/audio/1-18631-A-23.wav"
+sha256 = "cdbd39617f2955d86ec18a4032ecd9090369c23f3d8c6d650f62e9e1ee19ea6a"
+bytes = 441044
+
+[[files]]
+path = "noise/esc50_clock_tick.wav"
+category = "adversarial_noise"
+description = "ESC-50 clock tick (44.1 kHz mono, 5 s) — commit-pinned karolpiczak/ESC-50 clip 1-21934-A-38"
+source_repo = "karolpiczak/ESC-50"
+url = "https://raw.githubusercontent.com/karolpiczak/ESC-50/33c8ce9eb2cf0b1c2f8bcf322eb349b6be34dbb6/audio/1-21934-A-38.wav"
+sha256 = "8d26e40e0e382b0d2d7f6dafcb132cfe703ee3f7f32780e878fdb5a1aaffcc28"
+bytes = 441044
+
+[[files]]
+path = "noise/esc50_vacuum_cleaner.wav"
+category = "adversarial_noise"
+description = "ESC-50 vacuum cleaner / HVAC hum (44.1 kHz mono, 5 s) — commit-pinned karolpiczak/ESC-50 clip 1-100210-A-36"
+source_repo = "karolpiczak/ESC-50"
+url = "https://raw.githubusercontent.com/karolpiczak/ESC-50/33c8ce9eb2cf0b1c2f8bcf322eb349b6be34dbb6/audio/1-100210-A-36.wav"
+sha256 = "f97e97b0fe0afce323d858503b6fa3ffd6c8cb1162c43cf3b24461300fb9abf6"
+bytes = 441044
+
+[[files]]
+path = "noise/esc50_door_wood_knock.wav"
+category = "adversarial_noise"
+description = "ESC-50 door wood knock / desk bump (44.1 kHz mono, 5 s) — commit-pinned karolpiczak/ESC-50 clip 1-101336-A-30"
+source_repo = "karolpiczak/ESC-50"
+url = "https://raw.githubusercontent.com/karolpiczak/ESC-50/33c8ce9eb2cf0b1c2f8bcf322eb349b6be34dbb6/audio/1-101336-A-30.wav"
+sha256 = "e738266e395e378102f74e0920b05ff5937543788420d5b2a6b8d3df8bdb3910"
+bytes = 441044
+
+[[files]]
+path = "noise/esc50_church_bells.wav"
+category = "adversarial_noise"
+description = "ESC-50 church bells — steady melodic/music-like bleed proxy (44.1 kHz mono, 5 s) — commit-pinned karolpiczak/ESC-50 clip 1-13571-A-46"
+source_repo = "karolpiczak/ESC-50"
+url = "https://raw.githubusercontent.com/karolpiczak/ESC-50/33c8ce9eb2cf0b1c2f8bcf322eb349b6be34dbb6/audio/1-13571-A-46.wav"
+sha256 = "92baf64d0e246d513e7a94e3778459558dcc222ec7cd30b12c58092a3d903142"
+bytes = 441044
+
+# ------------------------------------------------------- derived (no network) --
+# Deterministic local DSP transforms of the pinned downloads above. Digests are
+# recorded into `_corpus_index.json` at fetch time so `mimir-eval` can verify
+# the full corpus (downloads + derived) on every run.
+
+[[derived]]
+path = "derived/bleed_jfk_minus22db.wav"
+op = "attenuate"
+description = "Far-field -22 dB speaker bleed (clean reference speech attenuated) for bleed_rejection_rate"
+source = "clean/jfk.wav"
+attenuate_db = -22.0
+
+[[derived]]
+path = "derived/bleed_two_speakers_en_1_minus22db.wav"
+op = "attenuate"
+description = "Far-field -22 dB multi-speaker meeting bleed for bleed_rejection_rate"
+source = "clean/two_speakers_en_1.wav"
+attenuate_db = -22.0
+
+[[derived]]
+path = "derived/bleed_two_speakers_en_2_minus22db.wav"
+op = "attenuate"
+description = "Far-field -22 dB multi-speaker meeting bleed for bleed_rejection_rate"
+source = "clean/two_speakers_en_2.wav"
+attenuate_db = -22.0
+
+[[derived]]
+path = "derived/noisy_speech_10db_run_a.wav"
+op = "mix_at_snr"
+description = "Clean speech (jfk phrase 1, voiced run 0.32-2.08 s fully contained) mixed with ESC-50 vacuum hum at exactly 10 dB SNR for noisy_10db_wer"
+speech_source = "clean/jfk.wav"
+speech_offset_ms = 0
+speech_duration_ms = 2100
+noise_source = "noise/esc50_vacuum_cleaner.wav"
+snr_db = 10.0
+lead_silence_ms = 1000
+tail_silence_ms = 1000
+
+[[derived]]
+path = "derived/noisy_speech_10db_run_b.wav"
+op = "mix_at_snr"
+description = "Clean speech (jfk phrase 2, voiced run 3.30-4.26 s fully contained) mixed with ESC-50 vacuum hum at exactly 10 dB SNR for noisy_10db_wer"
+speech_source = "clean/jfk.wav"
+speech_offset_ms = 3200
+speech_duration_ms = 1100
+noise_source = "noise/esc50_vacuum_cleaner.wav"
+snr_db = 10.0
+lead_silence_ms = 1000
+tail_silence_ms = 1000
+
+[[derived]]
+path = "derived/silence_room_tone_60s_48k.wav"
+op = "synth_room_tone"
+description = "60 s of deterministic synthetic room tone at ~-58 dBFS RMS, 48 kHz (drives StreamingResampler + VAD during steady silence for silence_cpu_us_per_sec)"
+duration_s = 60
+sample_rate = 48000
+rms_dbfs = -58.0
+seed = 20260106

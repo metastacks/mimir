@@ -1,0 +1,14 @@
+# Natural speech-with-pauses workday-cadence stream (silero-vad test fixture,
+# 60 s). No scripted hypotheses (no published ground truth for this clip): the
+# scenario exercises real VAD segmentation across natural pauses and records
+# the segment structure as a stability detail for W1/W2 comparison.
+
+[scenario]
+id = "cadence_silero_natural"
+kind = "cadence"
+description = "60 s natural cadence stream: VAD segmentation stability across pauses"
+context_mode = "SoloAmbient"
+
+[[stream]]
+unit = "cadence/silero_natural_test.wav"
+gap_ms = 1000

@@ -1,0 +1,33 @@
+# Verbal skill dispatch (skill_routing_accuracy): each scripted utterance must
+# route to exactly one expected skill via the real SkillRegistry trigger
+# matcher and SkillRunner dispatch path. Carrier: jfk clean speech.
+
+[scenario]
+id = "skill_routing_matrix"
+kind = "skills"
+description = "Verbal skill dispatch: show-me / remember-note / scout / open-workspace"
+context_mode = "SoloAmbient"
+
+[[stream]]
+unit = "clean/jfk.wav"
+gap_ms = 1500
+
+[[utterance]]
+final_hyp = "hey mimir show me the panther lake qbr"
+expect = "final"
+expect_skill = "show-me-web-search"
+
+[[utterance]]
+final_hyp = "mimir remember that the api rotation is on october fifth"
+expect = "final"
+expect_skill = "remember-note"
+
+[[utterance]]
+final_hyp = "hey mimir catch me up on the enablement plan"
+expect = "final"
+expect_skill = "meeting-context-scout"
+
+[[utterance]]
+final_hyp = "mimir open the q3 budget spreadsheet"
+expect = "final"
+expect_skill = "open-workspace-or-note"

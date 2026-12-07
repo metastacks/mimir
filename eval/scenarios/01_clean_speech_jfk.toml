@@ -1,0 +1,52 @@
+# Clean single-speaker reference speech (JFK inauguration, 4 natural VAD segments).
+# Ground truth: "And so, my fellow Americans, ask not what your country can do
+# for you -- ask what you can do for your country." (whisper.cpp sample).
+# The deterministic replay STT profile models a clean-speech acoustic model that
+# is error-free at the word level; pipeline-level losses (VAD onset clipping,
+# hallucination discard, guard redaction) are measured for real.
+
+[scenario]
+id = "clean_speech_jfk"
+kind = "clean_speech"
+description = "Clean reference speech (jfk.wav): 4 VAD segments, WER + onset recall + partial erasure"
+context_mode = "SoloAmbient"
+
+[[stream]]
+unit = "clean/jfk.wav"
+gap_ms = 1500
+
+[[utterance]]
+gt = "and so my fellow americans"
+final_hyp = "and so my fellow americans"
+hyp_onset_clipped = "so my fellow americans"
+onset_at_ms = 320
+first_word = "and"
+partials = ["and so", "and so my", "and so my follow", "and so my fellow", "and so my fellow"]
+expect = "final"
+
+[[utterance]]
+gt = "ask not what"
+final_hyp = "ask not what"
+hyp_onset_clipped = "not what"
+onset_at_ms = 3296
+first_word = "ask"
+partials = ["ask not", "ask not what", "ask not watch", "ask not what", "ask not what"]
+expect = "final"
+
+[[utterance]]
+gt = "your country can do for you"
+final_hyp = "your country can do for you"
+hyp_onset_clipped = "country can do for you"
+onset_at_ms = 5408
+first_word = "your"
+partials = ["your country", "your country can", "your country come", "your country can do", "your country can do"]
+expect = "final"
+
+[[utterance]]
+gt = "ask what you can do for your country"
+final_hyp = "ask what you can do for your country"
+hyp_onset_clipped = "what you can do for your country"
+onset_at_ms = 8192
+first_word = "ask"
+partials = ["ask what you", "ask watch you", "ask what you can", "ask what you can do", "ask what you can do"]
+expect = "final"
