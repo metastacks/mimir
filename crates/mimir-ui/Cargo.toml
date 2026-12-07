@@ -14,3 +14,6 @@ mimir-platform = { workspace = true, optional = true }
 anyhow.workspace = true
 tokio.workspace = true
 dioxus = { workspace = true, optional = true }
+
+[dev-dependencies]
+serde_json.workspace = true

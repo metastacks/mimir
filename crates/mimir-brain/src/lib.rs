@@ -1,16 +1,23 @@
 //! `mimir-brain`: Dual-horizon Sliding Window, event-driven coalescing batcher,
 //! provider-agnostic tiered LLM router (Gemini / Ollama / local heuristic fallback),
-//! rolling cold-horizon episode compaction into SQLite, and anti-flicker
-//! **ADHD Context Reel** synthesizer (`SPEC-04`, `ADR-004`, `AC-012`–`AC-015`).
+//! rolling cold-horizon episode compaction into SQLite, anti-flicker
+//! **ADHD Context Reel** synthesizer (`SPEC-04`, `ADR-004`, `AC-012`–`AC-015`),
+//! and progressive timeline-block running summaries (`v1.1` `REQ-BRN-08`, `AC-044`).
+
+pub mod block_summary;
+pub use block_summary::{
+    deterministic_running_summary, block_mode_key, ActiveBlock, BLOCK_COALESCE_WINDOW_MS,
+    RUNNING_SUMMARY_WORD_CAP,
+};
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use mimir_core::config::BrainConfig;
 use mimir_core::{
-    AddressingClass, AdhdContextReel, BrainEvent, ContextConnector, ContextItem, ContextMode,
-    ContextQuery, EventBus, EventId, GuardedText, InteractionId, LlmProvider, LlmRequest,
-    LlmResponse, LlmTier, MimirEvent, MimirStore, RetrievalMode, SituationalContext, SkillSummary,
-    UtteranceId,
+    AddressingClass, AdhdContextReel, BlockRefinementState, BrainEvent, ContextConnector,
+    ContextItem, ContextMode, ContextQuery, EventBus, EventId, GuardedText, InteractionId,
+    LlmProvider, LlmRequest, LlmResponse, LlmTier, MimirEvent, MimirStore, RetrievalMode,
+    SituationalContext, SkillSummary, UtteranceId,
 };
 use mimir_guard::SpeechGuard;
 use mimir_skills::SkillRunner;
@@ -301,13 +308,16 @@ impl LlmProvider for LocalHeuristicLlmProvider {
     async fn complete(&self, req: &LlmRequest) -> Result<LlmResponse> {
         let prompt = req.user_prompt.as_str();
         if req.expect_json {
-            // Extract latest utterance line for deterministic offline topic/entity synthesis.
-            let last_line = prompt
+            // Extract the utterance lines for deterministic offline topic/entity
+            // synthesis plus the v1.1 progressive block running summary
+            // (`REQ-BRN-08`): the fallback digests the same statement the
+            // Tier-1 cloud pass would have summarized, self-corrections included.
+            let utt_lines: Vec<&str> = prompt
                 .lines()
-                .rev()
-                .find(|l| l.starts_with("[UTT]"))
+                .filter(|l| l.starts_with("[UTT]"))
                 .map(|l| l.trim_start_matches("[UTT]").trim())
-                .unwrap_or("Listening quietly");
+                .collect();
+            let last_line = utt_lines.last().copied().unwrap_or("Listening quietly");
             let entities = extract_capitalized_entities(last_line);
             let right_now = truncate_words(last_line, 12);
             let open_loop = if last_line.contains('?') {
@@ -322,6 +332,7 @@ impl LlmProvider for LocalHeuristicLlmProvider {
                 "topic": right_now,
                 "entities": entities,
                 "open_loops": open_loop,
+                "running_summary": deterministic_running_summary(&utt_lines),
             });
             Ok(LlmResponse {
                 content: json.to_string(),
@@ -353,6 +364,11 @@ struct AmbientPassOutput {
     entities: Vec<String>,
     #[serde(default)]
     open_loops: Vec<String>,
+    /// v1.1 (`REQ-BRN-08`): progressive running summary for the active
+    /// timeline block's Tinted Inset, piggybacked on the same Tier-1 ambient
+    /// call so batching budgets (`AC-012`/`AC-013`) stay intact.
+    #[serde(default)]
+    running_summary: String,
 }
 
 /// Maximum number of recent compacted episode summaries re-injected into the
@@ -381,6 +397,10 @@ struct BrainMutableState {
     last_prompt_token_estimate: usize,
     prefetch_cooldowns: HashMap<String, i64>,
     recent_episode_summaries: VecDeque<GuardedText>,
+    /// v1.1 (`REQ-BRN-08`): the living timeline block currently being refined.
+    active_block: Option<ActiveBlock>,
+    /// Monotonic timeline block sequence for deterministic `block_id`s.
+    block_seq: u64,
 }
 
 /// Core sliding-window, event-driven batching, and ADHD Context Reel engine (`SPEC-04`).
@@ -423,6 +443,8 @@ impl SlidingWindowBrain {
                 last_prompt_token_estimate: 0,
                 prefetch_cooldowns: HashMap::new(),
                 recent_episode_summaries: VecDeque::new(),
+                active_block: None,
+                block_seq: 0,
             }),
         }
     }
@@ -492,7 +514,7 @@ impl SlidingWindowBrain {
         let word_count = text.as_str().split_whitespace().count();
         let approx_tokens = (text.as_str().len() / 4).max(1) + 6;
 
-        let (should_flush_ambient, evicted_episode) = {
+        let (should_flush_ambient, evicted_episode, block_events) = {
             let mut st = self.state.lock().expect("brain lock");
             st.hot_window.push_back(WindowUtterance {
                 utterance_id: utterance_id.clone(),
@@ -502,6 +524,10 @@ impl SlidingWindowBrain {
                 approx_tokens,
             });
             let evicted_episode = self.enforce_sliding_window_bounds(&mut st, now_ms);
+            // v1.1 (`REQ-BRN-08`): coalesce the utterance into the living
+            // timeline block and emit progressive BlockRefined updates.
+            let block_events =
+                self.update_timeline_block(&mut st, &utterance_id, text.as_str(), &addressing, ctx, now_ms);
 
             let should_flush = if addressing == AddressingClass::DirectToMimir {
                 false
@@ -515,13 +541,17 @@ impl SlidingWindowBrain {
                 let words_exceeded = st.pending_words >= self.cfg.batch_word_threshold;
                 words_exceeded || staleness_exceeded
             };
-            (should_flush, evicted_episode)
+            (should_flush, evicted_episode, block_events)
         };
 
         // Rolling cold-horizon compaction: persist the folded episode (if any)
         // outside the brain state lock (`REQ-BRN-06`).
         if let Some(episode) = evicted_episode {
             self.persist_episode(&episode);
+        }
+
+        for event in block_events {
+            self.bus.publish(MimirEvent::Brain(event));
         }
 
         if addressing == AddressingClass::DirectToMimir {
@@ -557,11 +587,17 @@ impl SlidingWindowBrain {
             }
         };
         if ready {
+            // Flush first so the Tier-1 pass refreshes the block's running
+            // summary (Refining) before the statement locks (Settled).
             self.flush_ambient_batch(ctx, skills, now_ms, false).await?;
-            Ok(true)
-        } else {
-            Ok(false)
         }
+        // v1.1 (`REQ-BRN-08`): once the coalescing window has elapsed with no
+        // further speech, the living block settles on the rail. This emits no
+        // LLM call — pure silence keeps zero spend (`AC-012`).
+        if let Some(event) = self.settle_active_block(now_ms) {
+            self.bus.publish(MimirEvent::Brain(event));
+        }
+        Ok(ready)
     }
 
     pub async fn flush_ambient_batch(
@@ -590,14 +626,14 @@ impl SlidingWindowBrain {
         if !batch_ids.is_empty() {
             self.bus
                 .publish(MimirEvent::Brain(BrainEvent::BatchStarted {
-                    utterance_ids: batch_ids,
+                    utterance_ids: batch_ids.clone(),
                 }));
         }
 
         let guarded_prompt = self.guard.sanitize_outbound(&prompt_str);
         let req = LlmRequest {
             tier: LlmTier::FastAmbient,
-            system_prompt: "Return JSON: {\"unchanged\":bool,\"topic\":\"<=14 words\",\"entities\":[],\"open_loops\":[\"<=12 words\"]}".to_string(),
+            system_prompt: "Return JSON: {\"unchanged\":bool,\"topic\":\"<=14 words\",\"entities\":[],\"open_loops\":[\"<=12 words\"],\"running_summary\":\"<=24 words running summary of the latest statement\"}".to_string(),
             user_prompt: guarded_prompt,
             expect_json: true,
             max_output_tokens: 200,
@@ -610,10 +646,13 @@ impl SlidingWindowBrain {
                 topic: String::new(),
                 entities: Vec::new(),
                 open_loops: Vec::new(),
+                running_summary: String::new(),
             });
 
         let mut queries_to_prefetch: Vec<String> = Vec::new();
         let mut emitted_reel: Option<AdhdContextReel> = None;
+        let mut block_refined: Option<BrainEvent> = None;
+        let mut anchored_prefetches: Vec<(String, Vec<UtteranceId>)> = Vec::new();
 
         {
             let mut st = self.state.lock().expect("brain lock");
@@ -668,6 +707,7 @@ impl SlidingWindowBrain {
                 st.adhd_reel.right_now = new_topic;
                 st.adhd_reel.active_threads = parsed
                     .open_loops
+                    .clone()
                     .into_iter()
                     .take(2)
                     .map(|s| enforce_word_cap(&s, 12))
@@ -679,13 +719,42 @@ impl SlidingWindowBrain {
             } else if st.adhd_reel.context_badge != badge {
                 st.adhd_reel.context_badge = badge;
             }
+
+            // v1.1 (`REQ-BRN-08`): refresh the living block's Tinted Inset
+            // running summary from the same Tier-1 pass — only when this batch
+            // anchors into the block, and never after it settled.
+            if !parsed.running_summary.is_empty() {
+                if let Some(block) = st.active_block.as_mut() {
+                    let anchored = batch_ids.iter().any(|id| block.utterance_ids.contains(id));
+                    if anchored && block.state != BlockRefinementState::Settled {
+                        block.revision += 1;
+                        block.state = BlockRefinementState::Refining;
+                        block.summary = self
+                            .guard
+                            .sanitize_outbound(&enforce_word_cap(&parsed.running_summary, RUNNING_SUMMARY_WORD_CAP));
+                        block_refined = Some(block_refined_event(block));
+                    }
+                }
+            }
+
+            // v1.1 (`REQ-BRN-08`): chronological anchors for context chips —
+            // the hot-window utterances that actually mentioned the entity.
+            for q in queries_to_prefetch.iter() {
+                let anchors = anchor_ids_for_query(&st, q, &batch_ids);
+                anchored_prefetches.push((q.clone(), anchors));
+            }
+        }
+
+        if let Some(event) = block_refined {
+            self.bus.publish(MimirEvent::Brain(event));
         }
 
         if let Some(reel) = emitted_reel {
             self.bus.publish(MimirEvent::Brain(BrainEvent::InterpretationNote {
                 id: EventId::new(),
                 timestamp_ms: now_ms,
-                utterance_ids: Vec::new(),
+                // v1.1: chronological block anchor (`REQ-BRN-08`).
+                utterance_ids: batch_ids.clone(),
                 summary: format!("Topic -> {}", reel.right_now),
                 extracted_entities: parsed.entities,
                 triggered_searches: queries_to_prefetch.clone(),
@@ -695,13 +764,14 @@ impl SlidingWindowBrain {
         }
 
         // Asynchronous deduplicated prefetch across configured connectors (`SPEC-05`, `AC-017`).
-        for q in queries_to_prefetch.into_iter().take(2) {
+        for (q, anchors) in anchored_prefetches.into_iter().take(2) {
             let items = self.prefetch_topic(&q, ctx).await;
             if !items.is_empty() {
                 self.bus
                     .publish(MimirEvent::Brain(BrainEvent::ContextItemsSurfaced {
                         topic: q,
-                        utterance_ids: Vec::new(),
+                        // v1.1: chronological block anchor (`REQ-BRN-08`).
+                        utterance_ids: anchors,
                         items,
                     }));
             }
@@ -728,7 +798,8 @@ impl SlidingWindowBrain {
                 self.bus
                     .publish(MimirEvent::Brain(BrainEvent::ContextItemsSurfaced {
                         topic: guarded_text.as_str().to_string(),
-                        utterance_ids: Vec::new(),
+                        // v1.1: chronological block anchor (`REQ-BRN-08`).
+                        utterance_ids: utterance_id.map(|u| vec![u.clone()]).unwrap_or_default(),
                         items,
                     }));
             }
@@ -752,6 +823,15 @@ impl SlidingWindowBrain {
             max_output_tokens: 350,
         };
         let resp = self.router.complete(&req).await?;
+        // v1.1 (`REQ-UI-11`, `AC-043`): stream the reply progressively in-place
+        // inside the originating timeline block before the completed markdown.
+        for delta_text in chunk_stream_deltas(&resp.content) {
+            self.bus
+                .publish(MimirEvent::Brain(BrainEvent::AssistantStreamDelta {
+                    interaction_id: interaction_id.clone(),
+                    delta_text,
+                }));
+        }
         self.bus
             .publish(MimirEvent::Brain(BrainEvent::AssistantResponseComplete {
                 interaction_id,
@@ -760,6 +840,78 @@ impl SlidingWindowBrain {
                 proposed_actions: Vec::new(),
             }));
         Ok(())
+    }
+
+    /// v1.1 (`REQ-BRN-08`): coalesces a newly ingested guarded utterance into
+    /// the living timeline block (same mode + `< 4.0 s` gap, `REQ-UI-09`),
+    /// returning the `BlockRefined` events to publish: a `Settled` event for
+    /// the closed block (if any) followed by the open/coalesce update.
+    fn update_timeline_block(
+        &self,
+        st: &mut BrainMutableState,
+        utterance_id: &UtteranceId,
+        text: &str,
+        addressing: &AddressingClass,
+        ctx: &SituationalContext,
+        now_ms: i64,
+    ) -> Vec<BrainEvent> {
+        let mode_key = block_mode_key(addressing, ctx);
+        let mut events = Vec::new();
+        let coalesces = st
+            .active_block
+            .as_ref()
+            .map(|b| b.should_coalesce(&mode_key, now_ms))
+            .unwrap_or(false);
+
+        if coalesces {
+            let block = st.active_block.as_mut().expect("coalesce checked above");
+            block.push_utterance(utterance_id.clone(), text, now_ms);
+            block.summary = self.guarded_block_summary(block);
+            events.push(block_refined_event(block));
+            return events;
+        }
+
+        // A new statement begins (mode change, topic shift, or pause >= 4.0 s):
+        // the settled entry remains on the rail and the timeline advances.
+        if let Some(mut closed) = st.active_block.take() {
+            if closed.settle() {
+                events.push(block_refined_event(&closed));
+            }
+        }
+        st.block_seq += 1;
+        let block_id = format!("blk-{:06}", st.block_seq);
+        let mut block = ActiveBlock::new(block_id, mode_key, utterance_id.clone(), text, now_ms);
+        block.summary = self.guarded_block_summary(&block);
+        events.push(block_refined_event(&block));
+        st.active_block = Some(block);
+        events
+    }
+
+    /// v1.1 (`REQ-BRN-08`): locks the living block once the coalescing window
+    /// elapsed with no further speech. Emits no LLM call (`AC-012`).
+    fn settle_active_block(&self, now_ms: i64) -> Option<BrainEvent> {
+        let mut st = self.state.lock().expect("brain lock");
+        let block = st.active_block.as_mut()?;
+        if now_ms - block.last_ended_ms < BLOCK_COALESCE_WINDOW_MS {
+            return None;
+        }
+        if block.settle() {
+            Some(block_refined_event(block))
+        } else {
+            None
+        }
+    }
+
+    /// Deterministic guarded running-summary digest for a block's recent
+    /// utterances (self-correction aware).
+    fn guarded_block_summary(&self, block: &ActiveBlock) -> GuardedText {
+        let texts: Vec<&str> = block
+            .recent_texts
+            .iter()
+            .map(|s| s.as_str())
+            .collect();
+        self.guard
+            .sanitize_outbound(&deterministic_running_summary(&texts))
     }
 
     async fn prefetch_topic(&self, query: &str, ctx: &SituationalContext) -> Vec<ContextItem> {
@@ -921,6 +1073,77 @@ impl SlidingWindowBrain {
     }
 }
 
+/// Formats an [`ActiveBlock`] into its wire [`BrainEvent::BlockRefined`]
+/// (`REQ-BRN-08`).
+fn block_refined_event(block: &ActiveBlock) -> BrainEvent {
+    BrainEvent::BlockRefined {
+        block_id: block.block_id.clone(),
+        utterance_ids: block.utterance_ids.clone(),
+        running_summary: block.summary.clone(),
+        state: block.state,
+        revision: block.revision,
+    }
+}
+
+/// v1.1 (`REQ-BRN-08`): chronological anchors for a prefetch query — the
+/// hot-window utterances that actually mentioned the entity (case-insensitive
+/// substring), falling back to the living block's anchors, then the batch.
+fn anchor_ids_for_query(
+    st: &BrainMutableState,
+    query: &str,
+    batch_ids: &[UtteranceId],
+) -> Vec<UtteranceId> {
+    let needle = query.trim().to_ascii_lowercase();
+    let mut ids: Vec<UtteranceId> = st
+        .hot_window
+        .iter()
+        .filter(|u| !needle.is_empty() && u.text.as_str().to_ascii_lowercase().contains(&needle))
+        .map(|u| u.utterance_id.clone())
+        .collect();
+    if ids.is_empty() {
+        if let Some(block) = &st.active_block {
+            ids = block.utterance_ids.clone();
+        } else {
+            ids = batch_ids.to_vec();
+        }
+    }
+    ids
+}
+
+/// v1.1 (`REQ-UI-11`, `AC-043`): deterministically chunks a completed Tier-2
+/// reply into progressive word-group deltas so the HUD streams the answer
+/// in-place inside its originating timeline block. Deltas concatenate back to
+/// the original word sequence (including paragraph breaks).
+fn chunk_stream_deltas(markdown: &str) -> Vec<String> {
+    const WORDS_PER_DELTA: usize = 6;
+    let mut deltas = Vec::new();
+    let mut current = String::new();
+    let mut words = 0usize;
+    for line in markdown.lines() {
+        for word in line.split_whitespace() {
+            if words >= WORDS_PER_DELTA {
+                current.push(' ');
+                deltas.push(std::mem::take(&mut current));
+                words = 0;
+            }
+            if !current.is_empty() && !current.ends_with('\n') {
+                current.push(' ');
+            }
+            current.push_str(word);
+            words += 1;
+        }
+        // Preserve paragraph breaks inside the current delta.
+        if !current.is_empty() {
+            current.push('\n');
+        }
+    }
+    let trimmed = current.trim().to_string();
+    if !trimmed.is_empty() {
+        deltas.push(trimmed);
+    }
+    deltas
+}
+
 fn build_bounded_ambient_prompt(
     st: &BrainMutableState,
     ctx: &SituationalContext,
@@ -1031,7 +1254,7 @@ mod tests {
     use mimir_core::MimirStore;
     use mimir_skills::SkillRegistry;
 
-    fn make_brain() -> (SlidingWindowBrain, Arc<LlmRouter>, Arc<SpeechGuard>) {
+    fn make_brain() -> (SlidingWindowBrain, Arc<LlmRouter>, Arc<SpeechGuard>, EventBus) {
         let bus = EventBus::default();
         let store = MimirStore::open_in_memory().unwrap();
         let guard = Arc::new(SpeechGuard::default());
@@ -1059,14 +1282,14 @@ mod tests {
             runner,
             Vec::new(),
             guard.clone(),
-            bus,
+            bus.clone(),
         );
-        (brain, router, guard)
+        (brain, router, guard, bus)
     }
 
     #[tokio::test]
     async fn zero_silence_spend_coalescing_bounded_window_and_adhd_reel_ac012_ac013_ac014_ac015() {
-        let (brain, router, guard) = make_brain();
+        let (brain, router, guard, _bus) = make_brain();
         let ctx = SituationalContext::default();
 
         // AC-012: 5 minutes of quiet ticks with no speech -> ZERO LLM calls!
@@ -1159,6 +1382,204 @@ mod tests {
             brain.on_quiet_tick(&ctx, &[], t + 5_000).await.unwrap();
         }
         assert!(brain.last_prompt_token_estimate() <= 2_500);
+    }
+
+    /// AC-044 (`REQ-BRN-08`): an evolving statement including mid-thought
+    /// self-correction emits monotonic `BlockRefined` updates
+    /// (`Forming` -> `Refining` -> `Settled`) with `GuardedText` summaries
+    /// anchored by `utterance_ids`, degrading cleanly to the deterministic
+    /// `LocalHeuristicLlmProvider` offline (zero cloud keys configured).
+    #[tokio::test]
+    async fn progressive_block_summary_forming_refining_settled_ac044() {
+        let (brain, router, guard, bus) = make_brain();
+        let ctx = SituationalContext::default();
+        let mut rx = bus.subscribe();
+
+        // Two same-mode utterances within the 4.0 s coalescing window; the
+        // second self-corrects mid-thought ("Tuesday ... actually no, October fifth").
+        brain
+            .ingest_utterance(
+                UtteranceId::new(),
+                guard.sanitize_outbound("Let's keep the dry run on Tuesday afternoon"),
+                false,
+                AddressingClass::MeetingSpeech,
+                20,
+                &ctx,
+                &[],
+                1_000,
+            )
+            .await
+            .unwrap();
+        brain
+            .ingest_utterance(
+                UtteranceId::new(),
+                guard.sanitize_outbound("actually no, push it to October fifth so the rack arrives"),
+                false,
+                AddressingClass::MeetingSpeech,
+                20,
+                &ctx,
+                &[],
+                3_000,
+            )
+            .await
+            .unwrap();
+
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            events.push(ev);
+        }
+        let refined: Vec<(String, Vec<UtteranceId>, String, BlockRefinementState, u64)> = events
+            .into_iter()
+            .filter_map(|ev| match ev {
+                MimirEvent::Brain(BrainEvent::BlockRefined {
+                    block_id,
+                    utterance_ids,
+                    running_summary,
+                    state,
+                    revision,
+                }) => Some((
+                    block_id,
+                    utterance_ids,
+                    running_summary.as_str().to_string(),
+                    state,
+                    revision,
+                )),
+                _ => None,
+            })
+            .collect();
+
+        assert_eq!(refined.len(), 2, "Forming + self-correcting Refining");
+        // Same living block, monotonic revisions, monotonic state machine.
+        assert_eq!(refined[0].0, refined[1].0);
+        assert_eq!(refined[0].3, BlockRefinementState::Forming);
+        assert_eq!(refined[1].3, BlockRefinementState::Refining);
+        assert!(refined[1].4 > refined[0].4, "revisions must be monotonic");
+        // Both utterances anchor the block chronologically.
+        assert_eq!(refined[1].1.len(), 2);
+        // The self-correcting digest reflects the corrected intent, not the
+        // stale "Tuesday" prefix (deterministic LocalHeuristicLlmProvider path).
+        assert!(refined[1].2.starts_with("Revised: "));
+        assert!(refined[1].2.contains("October fifth"));
+        assert!(!refined[1].2.contains("Tuesday"));
+
+        // Quiet tick -> Tier-1 ambient pass refreshes the inset summary
+        // (still Refining), then the statement settles. Still NO extra LLM
+        // call beyond the single ambient batch pass (AC-013 batching intact).
+        let calls_before = router.total_calls();
+        assert_eq!(calls_before, 0, "ingestion makes zero LLM calls");
+        brain.on_quiet_tick(&ctx, &[], 8_000).await.unwrap();
+        assert_eq!(router.total_calls(), 1, "exactly one ambient pass");
+
+        let mut after_flush = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            after_flush.push(ev);
+        }
+        let states: Vec<BlockRefinementState> = after_flush
+            .into_iter()
+            .filter_map(|ev| match ev {
+                MimirEvent::Brain(BrainEvent::BlockRefined { state, .. }) => Some(state),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            states,
+            vec![
+                BlockRefinementState::Refining,
+                BlockRefinementState::Settled
+            ],
+            "quiet tick refines then settles"
+        );
+
+        // A second quiet tick with no speech settles nothing more and spends
+        // zero LLM calls (`AC-012`).
+        brain.on_quiet_tick(&ctx, &[], 15_000).await.unwrap();
+        assert_eq!(router.total_calls(), 1);
+        let mut drained = 0;
+        while let Ok(_ev) = rx.try_recv() {
+            drained += 1;
+        }
+        assert_eq!(drained, 0, "no duplicate Settled events");
+    }
+
+    /// `REQ-BRN-08`: a later statement in a different mode (or after a
+    /// `>= 4.0 s` pause) settles the previous block and opens a new one; the
+    /// `InterpretationNote` and `ContextItemsSurfaced` events carry the
+    /// originating `utterance_ids` anchors.
+    #[tokio::test]
+    async fn mode_shift_advances_blocks_and_anchors_notes_and_context_ac044_req_brn08() {
+        let (brain, _router, guard, bus) = make_brain();
+        let ctx = SituationalContext::default();
+        let mut rx = bus.subscribe();
+
+        brain
+            .ingest_utterance(
+                UtteranceId::new(),
+                guard.sanitize_outbound("Aligning the Panther Lake QBR with Q3 enablement"),
+                false,
+                AddressingClass::MeetingSpeech,
+                20,
+                &ctx,
+                &[],
+                1_000,
+            )
+            .await
+            .unwrap();
+        // Muted-aside mode shift -> new block, old block settles.
+        brain
+            .ingest_utterance(
+                UtteranceId::new(),
+                guard.sanitize_outbound("Mimir, pull up the enablement spreadsheet"),
+                false,
+                AddressingClass::DirectToMimir,
+                95,
+                &ctx,
+                &[],
+                2_000,
+            )
+            .await
+            .unwrap();
+        brain.flush_ambient_batch(&ctx, &[], 3_000, true).await.unwrap();
+
+        let mut block_ids = Vec::new();
+        let mut note_anchors = 0usize;
+        let mut direct_context_anchors = 0usize;
+        while let Ok(ev) = rx.try_recv() {
+            match ev {
+                MimirEvent::Brain(BrainEvent::BlockRefined { block_id, .. }) => {
+                    block_ids.push(block_id);
+                }
+                MimirEvent::Brain(BrainEvent::InterpretationNote { utterance_ids, .. }) => {
+                    assert!(!utterance_ids.is_empty(), "note must carry anchors");
+                    note_anchors += 1;
+                }
+                MimirEvent::Brain(BrainEvent::ContextItemsSurfaced { utterance_ids, .. }) => {
+                    assert!(!utterance_ids.is_empty(), "chips must carry anchors");
+                    direct_context_anchors += 1;
+                }
+                _ => {}
+            }
+        }
+        assert!(note_anchors >= 1, "ambient InterpretationNote anchored");
+        assert_eq!(direct_context_anchors, 0, "no connectors configured");
+        // Meeting block forms, then settles when the mode shifts; the direct
+        // request opens a fresh to-mimir block on the rail.
+        assert_eq!(block_ids.len(), 3);
+        assert_eq!(block_ids[0], block_ids[1], "same block forms then settles");
+        assert_ne!(block_ids[1], block_ids[2], "mode shift opens a new block");
+    }
+
+    /// `AC-043` (`REQ-UI-11`): word-chunked stream deltas concatenate back to
+    /// the original reply (no lost inter-word spaces, paragraph breaks kept).
+    #[test]
+    fn stream_deltas_round_trip_the_reply_text_ac043() {
+        let markdown = "Panther Lake Q3 alignment is on track for October fifth.\n\nThe rack arrives before the dry run.";
+        let deltas = chunk_stream_deltas(markdown);
+        assert!(deltas.len() >= 2, "multi-chunk reply streams progressively");
+        assert!(
+            deltas.iter().all(|d| !d.trim().is_empty()),
+            "no empty deltas"
+        );
+        assert_eq!(deltas.concat(), markdown, "deltas must concatenate to the original");
     }
 }
 
