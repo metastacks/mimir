@@ -3271,6 +3271,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "mimir-ipc"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "mimir-core",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "mimir-platform"
 version = "0.1.0"
 dependencies = [

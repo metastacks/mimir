@@ -11,6 +11,7 @@ members = [
     "crates/mimir-connectors",
     "crates/mimir-actions",
     "crates/mimir-platform",
+    "crates/mimir-ipc",
     "crates/mimir-ui",
     "crates/mimir-app",
     "crates/mimir-harness",
