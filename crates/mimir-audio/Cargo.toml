@@ -18,6 +18,10 @@ ogg.workspace = true
 hound.workspace = true
 sha2.workspace = true
 hex.workspace = true
+serde.workspace = true
+# v1.1 Stage-1 micro-VAD: pure-Rust, no_std, zero-dependency, 256-sample
+# (16 ms) frames (`REQ-AUD-07`).
+earshot = { version = "2.0.0", default-features = false }
 
 [dev-dependencies]
 tempfile = "3"
