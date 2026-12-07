@@ -108,9 +108,13 @@ pub fn render_markdown(report: &EvalReport) -> String {
     out.push_str(
         "- `silence_cpu_us_per_sec` — user+sys CPU µs (`getrusage`) per second of 48 kHz \
          room tone pushed through the resampler + VAD + pre-roll maintenance with the UI \
-         hidden (headless daemon condition).\n\
-         - `noise_stt_leak_rate` — fraction of ESC-50 non-speech clips that produce at \
-         least one VAD segment reaching Stage 3 full STT.\n\
+         hidden (headless daemon condition). The harness decodes the corpus WAV before \
+         the measured window opens, so the metric covers only the product pipeline \
+         (harness decode cost excluded).\n\
+         - `noise_stt_leak_rate` — fraction of ESC-50 non-speech clips whose audio \
+         reaches Stage 3 full STT (a post-gate `SttEngine::finalize` invocation), i.e. \
+         leaks past the W1 earshot cascade and the W2 spoken-language gate; pre-gate \
+         VAD segment completions are not counted.\n\
          - `idle_timer_wakeups_per_min` — bus events emitted per minute of steady silence \
          (telemetry timer suppressed with the popover closed).\n\
          - `clean_speech_wer` / `noisy_10db_wer` — pooled normalized word-level \

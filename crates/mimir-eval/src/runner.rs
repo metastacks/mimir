@@ -2,7 +2,7 @@
 //! scorecard (`SPEC-12` §3) from the recorded pipeline evidence.
 
 use crate::corpus::Corpus;
-use crate::driver::{self, ScenarioOutcome, UtteranceOutcome};
+use crate::driver::{self, ScenarioOutcome, UnitOutcome, UtteranceOutcome};
 use crate::metrics;
 use crate::scenario::{self, ScenarioFile, ScenarioKind};
 use crate::{CorpusSummary, EvalReport, Metrics, ScenarioDetail};
@@ -99,23 +99,31 @@ fn aggregate_metrics(
         m.daemon_idle_rss_mb = driver::process_rss_mb().map(round4);
     }
 
-    let noise_units: Vec<&(String, usize)> = outcomes
+    let noise_units: Vec<&UnitOutcome> = outcomes
         .iter()
         .filter(|o| o.kind == "noise")
         .flat_map(|o| o.units.iter())
         .collect();
     if !noise_units.is_empty() {
-        let leaked = noise_units.iter().filter(|(_, n)| *n > 0).count();
+        // `SPEC-12` §3: fraction of ESC-50 non-speech clips whose audio
+        // REACHES Stage 3 full STT (post-gate `SttEngine::finalize`
+        // invocations) — not pre-gate VAD segment completions, which sit
+        // upstream of the W1 earshot cascade and W2 spoken-language gate and
+        // therefore cannot measure real leakage.
+        let leaked = noise_units
+            .iter()
+            .filter(|u| u.stage3_stt_reaches > 0)
+            .count();
         m.noise_stt_leak_rate = Some(round4(leaked as f64 / noise_units.len() as f64));
     }
 
-    let bleed_units: Vec<&(String, usize)> = outcomes
+    let bleed_units: Vec<&UnitOutcome> = outcomes
         .iter()
         .filter(|o| o.kind == "bleed")
         .flat_map(|o| o.units.iter())
         .collect();
     if !bleed_units.is_empty() {
-        let rejected = bleed_units.iter().filter(|(_, n)| *n == 0).count();
+        let rejected = bleed_units.iter().filter(|u| u.segments == 0).count();
         m.bleed_rejection_rate = Some(round4(rejected as f64 / bleed_units.len() as f64));
     }
 
@@ -317,7 +325,11 @@ fn scenario_detail(o: &ScenarioOutcome) -> ScenarioDetail {
         json!(o
             .units
             .iter()
-            .map(|(u, n)| json!({"unit": u, "segments": n}))
+            .map(|u| json!({
+                "unit": u.unit,
+                "segments": u.segments,
+                "stage3_stt_reaches": u.stage3_stt_reaches,
+            }))
             .collect::<Vec<_>>()),
     );
     d.insert(
@@ -334,6 +346,7 @@ fn scenario_detail(o: &ScenarioOutcome) -> ScenarioDetail {
                 "seconds": round4(sil.seconds),
                 "cpu_us_per_sec": round4(sil.cpu_us_per_sec),
                 "events_during_silence": sil.events_during_silence,
+                "decodes_during_window": sil.decodes_during_window,
             }),
         );
     }
@@ -393,5 +406,123 @@ fn scenario_detail(o: &ScenarioOutcome) -> ScenarioDetail {
         id: o.id.clone(),
         kind: o.kind.clone(),
         details: d.into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::corpus::{Corpus, CorpusIndex};
+    use crate::driver::UnitOutcome;
+    use std::collections::BTreeMap;
+
+    fn noise_outcome(units: Vec<UnitOutcome>) -> ScenarioOutcome {
+        ScenarioOutcome {
+            id: "noise_test".to_string(),
+            kind: "noise".to_string(),
+            context_mode: "SoloAmbient".to_string(),
+            units,
+            utterances: Vec::new(),
+            unmatched_scripts: Vec::new(),
+            unscripted_segments: 0,
+            total_segments: 0,
+            context_texts: Vec::new(),
+            silence: None,
+        }
+    }
+
+    fn empty_corpus() -> Corpus {
+        Corpus {
+            root: std::path::PathBuf::from("/nonexistent"),
+            index: CorpusIndex {
+                corpus_id: "test-corpus".to_string(),
+                schema_version: 1,
+                downloaded_bytes: 0,
+                files: BTreeMap::new(),
+            },
+            digest: String::new(),
+        }
+    }
+
+    fn unit(rel: &str, segments: usize, stage3_stt_reaches: usize) -> UnitOutcome {
+        UnitOutcome {
+            unit: rel.to_string(),
+            segments,
+            stage3_stt_reaches,
+        }
+    }
+
+    /// FIX 2 (`noise_stt_leak_rate` definition, `SPEC-12` §3): the leak rate
+    /// counts clips whose audio REACHES Stage-3 full STT (post-gate), not
+    /// clips that merely completed a pre-gate VAD segment upstream of the
+    /// W1/W2 gates. A clip with completed segments but zero Stage-3 reaches
+    /// (every segment discarded by the gates) must NOT count as leaked.
+    #[test]
+    fn noise_stt_leak_counts_stage3_reaches_not_vad_segments() {
+        let outcomes = vec![noise_outcome(vec![
+            unit("noise/a.wav", 4, 0),
+            unit("noise/b.wav", 0, 0),
+            unit("noise/c.wav", 2, 1),
+        ])];
+        let m = aggregate_metrics(&outcomes, &[], &empty_corpus(), "wopr-linux-ci");
+        // Only clip c leaked (one Stage-3 reach). The pre-gate VAD-segment
+        // definition would have counted a and c (2/3).
+        assert_eq!(m.noise_stt_leak_rate, Some(0.3333));
+    }
+
+    /// FIX 2 (gate-rejection side): when every noise clip's segments are
+    /// discarded by the upstream gates (zero Stage-3 reaches), the leak rate
+    /// is exactly 0.0 — the W1+W2 target state.
+    #[test]
+    fn noise_stt_leak_zero_when_gates_reject_all_segments() {
+        let outcomes = vec![noise_outcome(vec![
+            unit("noise/a.wav", 4, 0),
+            unit("noise/b.wav", 1, 0),
+        ])];
+        let m = aggregate_metrics(&outcomes, &[], &empty_corpus(), "wopr-linux-ci");
+        assert_eq!(m.noise_stt_leak_rate, Some(0.0));
+    }
+
+    /// FIX 2 (post-STT discards still count): a clip whose segment reached
+    /// Stage 3 and was then discarded by the v1.0 hallucination filter still
+    /// leaked — the expensive transcription ran.
+    #[test]
+    fn noise_stt_leak_counts_post_stt_discards() {
+        let outcomes = vec![noise_outcome(vec![
+            unit("noise/a.wav", 3, 3),
+            unit("noise/b.wav", 0, 0),
+        ])];
+        let m = aggregate_metrics(&outcomes, &[], &empty_corpus(), "wopr-linux-ci");
+        assert_eq!(m.noise_stt_leak_rate, Some(0.5));
+    }
+
+    /// FIX 1/2 evidence shape: per-unit details carry both counters and the
+    /// silence evidence proves decode exclusion from the measured window.
+    #[test]
+    fn scenario_detail_reports_stage3_reaches_and_window_decodes() {
+        let mut outcome = noise_outcome(vec![unit("noise/a.wav", 2, 1)]);
+        outcome.silence = Some(crate::driver::SilenceMeasurement {
+            cpu_us_per_sec: 34.0,
+            wakeups_per_min: 0.0,
+            events_during_silence: 0,
+            seconds: 60.0,
+            decodes_during_window: 0,
+        });
+        let detail = scenario_detail(&outcome);
+        let units = detail
+            .details
+            .get("units")
+            .and_then(|v| v.as_array())
+            .expect("units array");
+        assert_eq!(units.len(), 1);
+        assert_eq!(units[0].get("segments"), Some(&json!(2)));
+        assert_eq!(units[0].get("stage3_stt_reaches"), Some(&json!(1)));
+        let silence = detail
+            .details
+            .get("silence")
+            .and_then(|v| v.as_object())
+            .expect("silence object");
+        assert_eq!(silence.get("decodes_during_window"), Some(&json!(0)));
+        assert_eq!(silence.get("cpu_us_per_sec"), Some(&json!(34.0)));
     }
 }

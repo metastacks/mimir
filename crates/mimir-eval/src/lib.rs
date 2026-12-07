@@ -5,6 +5,16 @@
 //! over a compact, 100% SHA-256-pinned public corpus (`REQ-EVL-01`/`REQ-EVL-02`),
 //! verifies back-to-back repeatability (`REQ-EVL-03`), and enforces regression
 //! gates against the locked `v1.0` baseline (`REQ-EVL-04`).
+//!
+//! Measurement hygiene (harness fixes, profiled 2026-12):
+//! - `silence_cpu_us_per_sec` covers only the product pipeline: corpus WAV
+//!   audio is decoded BEFORE the measured window opens, so the harness's own
+//!   `hound` decode (measurement scaffolding) can never inflate the metric.
+//! - `noise_stt_leak_rate` counts Stage-3 full-STT reaches (post-gate
+//!   `SttEngine::finalize` invocations) per `SPEC-12` §3, not pre-gate VAD
+//!   segment completions in `mimir-audio` (which sit upstream of the W1
+//!   earshot cascade and W2 spoken-language gate and cannot measure real
+//!   leakage).
 
 pub mod cli;
 pub mod corpus;
