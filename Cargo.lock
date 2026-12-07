@@ -3330,6 +3330,7 @@ dependencies = [
  "dioxus",
  "mimir-core",
  "mimir-platform",
+ "serde_json",
  "tokio",
 ]
 

@@ -1,7 +1,17 @@
 //! `mimir-ui`: Dioxus 0.7 menu bar icon state machine (`tray-icon`/`muda`),
-//! top-right Popover HUD, live transcript & skill/context stream, interactive
-//! `AskUser` prompt card, Mini-Mode, Screen-Share Safe Mode, and the pinned
-//! bottom **ADHD Context Reel** (`SPEC-07`, `ADR-001`, `AC-023`–`AC-026`).
+//! top-right Popover HUD with the v1.1 **Option D Timeline Rail** (unified
+//! chronological statement blocks, Tinted Inset running summaries, and Soft
+//! De-Blur word-level diffing), interactive `AskUser` prompt card, Mini-Mode,
+//! Screen-Share Safe Mode, and the pinned bottom **ADHD Context Reel**
+//! (`SPEC-07`, `ADR-001`, `ADR-010`, `AC-023`–`AC-026`, `AC-040`–`AC-044`).
+
+pub mod timeline;
+
+pub use timeline::{
+    diff_word_spans, format_gutter_timestamp, tokenize, BlockSummary, RenderFrameGate,
+    TimelineBlock, TimelineMode, TokenClass, BLOCK_COALESCE_WINDOW_MS, MAX_TIMELINE_BLOCKS,
+    RENDER_FRAME_INTERVAL_MS, SOFT_DEBLUR_CSS, TIMELINE_GUTTER_WIDTH_PX, TIMELINE_RAIL_WIDTH_PX,
+};
 
 #[cfg(feature = "desktop-shell")]
 use dioxus::desktop::tao::dpi::{LogicalPosition, LogicalSize};
@@ -19,30 +29,13 @@ use dioxus::desktop::{
 #[cfg(feature = "desktop-shell")]
 use dioxus::prelude::*;
 use mimir_core::{
-    AdhdContextReel, AudioEvent, BrainEvent, ContextItem, ContextMode, EventBus, GuardEvent,
-    MenuBarState, MimirEvent, RedactionKind, SituationalContext, SkillEvent, TranscriptEvent,
-    UiCommand, UserPromptRequest, UtteranceId,
+    AddressingClass, AdhdContextReel, AudioEvent, BrainEvent, ContextMode, EventBus, GuardEvent,
+    GuardedText, InteractionId, MenuBarState, MimirEvent, RedactionKind, SituationalContext,
+    SkillEvent, TranscriptEvent, UiCommand, UserPromptRequest, UtteranceId,
 };
 #[cfg(feature = "desktop-shell")]
 use mimir_core::MuteState;
 use std::collections::VecDeque;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum StreamFilterTab {
-    All,
-    Transcript,
-    Context,
-    Skills,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct TranscriptRow {
-    pub utterance_id: UtteranceId,
-    pub badge: String,
-    pub text: String,
-    pub is_partial: bool,
-    pub redacted: bool,
-}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct SkillPillRow {
@@ -51,7 +44,9 @@ pub struct SkillPillRow {
 }
 
 /// Testable reactive UI model enforcing partial-to-final continuity (`AC-024`),
-/// pinned ADHD Context Reel state, and visibility gating (`AC-026`).
+/// pinned ADHD Context Reel state, visibility gating (`AC-026`), and the v1.1
+/// Option D Timeline Rail with Tinted Inset running summaries, Soft De-Blur
+/// word diffing, and smart auto-scroll (`AC-040`–`AC-043`).
 #[derive(Clone, Debug)]
 pub struct HudStateModel {
     pub visible: bool,
@@ -60,21 +55,37 @@ pub struct HudStateModel {
     pub privacy_paused: bool,
     pub screen_share_safe: bool,
     pub show_breadcrumbs: bool,
-    pub active_tab: StreamFilterTab,
     pub menu_bar_state: MenuBarState,
     pub active_mic_name: String,
     pub rms_bars: [f32; 7],
     pub is_speech_active: bool,
     pub context: SituationalContext,
-    pub utterances: VecDeque<TranscriptRow>,
-    pub interpretations: VecDeque<String>,
-    pub context_cards: VecDeque<ContextItem>,
+    /// v1.1 Option D Timeline Rail (`REQ-UI-09`): the single chronological
+    /// Zone 2 stream — coalesced statement blocks, newest last.
+    pub timeline: VecDeque<TimelineBlock>,
+    /// Flat recent skill ribbons (`mimir-harness` assertion surface).
     pub skill_pills: VecDeque<SkillPillRow>,
-    pub assistant_replies: VecDeque<String>,
     pub shield_notices: VecDeque<String>,
     pub active_prompt: Option<UserPromptRequest>,
     pub adhd_reel: AdhdContextReel,
     pub breadcrumb_history: VecDeque<String>,
+    /// v1.1 (`REQ-UI-10`, `AC-042`): coalesced render frame gate (`<= 20 Hz`).
+    pub render_gate: RenderFrameGate,
+    /// Render frames actually driven — only advances while visible, so a hidden
+    /// HUD drives exactly `0` frames (`AC-026`).
+    pub render_revision: u64,
+    /// v1.1 (`REQ-UI-12`): smart auto-scroll state — `true` pins Zone 2 to the
+    /// live edge; scrolling up releases it until "Jump to live".
+    pub follow_live_edge: bool,
+    /// Recent addressing classifications for `To Mimir` / `Skill` rail-mode
+    /// reclassification (bounded, newest last).
+    pub addressing_log: Vec<(UtteranceId, AddressingClass)>,
+    /// Monotonic counter for UI-created block ids pending brain `BlockRefined`
+    /// adoption.
+    pub ui_block_seq: u64,
+    /// Most recent event timestamp observed (drives the render frame gate for
+    /// anchorless events).
+    pub last_event_ms: i64,
 }
 
 impl Default for HudStateModel {
@@ -86,21 +97,23 @@ impl Default for HudStateModel {
             privacy_paused: false,
             screen_share_safe: false,
             show_breadcrumbs: false,
-            active_tab: StreamFilterTab::All,
             menu_bar_state: MenuBarState::IdleListening,
             active_mic_name: "Default Microphone".to_string(),
             rms_bars: [0.12; 7],
             is_speech_active: false,
             context: SituationalContext::default(),
-            utterances: VecDeque::new(),
-            interpretations: VecDeque::new(),
-            context_cards: VecDeque::new(),
+            timeline: VecDeque::new(),
             skill_pills: VecDeque::new(),
-            assistant_replies: VecDeque::new(),
             shield_notices: VecDeque::new(),
             active_prompt: None,
             adhd_reel: AdhdContextReel::default(),
             breadcrumb_history: VecDeque::new(),
+            render_gate: RenderFrameGate::default(),
+            render_revision: 0,
+            follow_live_edge: true,
+            addressing_log: Vec::new(),
+            ui_block_seq: 0,
+            last_event_ms: 0,
         }
     }
 }
@@ -152,34 +165,35 @@ impl HudStateModel {
             },
             MimirEvent::Transcript(te) => match te {
                 TranscriptEvent::Partial {
-                    utterance_id, text, ..
+                    utterance_id,
+                    text,
+                    confirmed_prefix,
+                    revision,
+                    emitted_at_ms,
+                    ..
                 } => {
-                    let badge = self.speaker_badge();
-                    self.upsert_utterance(TranscriptRow {
+                    self.apply_transcript(
                         utterance_id,
-                        badge,
-                        text: text.as_str().to_string(),
-                        is_partial: true,
-                        redacted: text.has_redactions(),
-                    });
+                        &text,
+                        Some(&confirmed_prefix),
+                        revision,
+                        true,
+                        emitted_at_ms,
+                    );
                 }
                 TranscriptEvent::Final {
-                    utterance_id, text, ..
+                    utterance_id,
+                    text,
+                    ended_at_ms,
+                    ..
                 } => {
-                    let badge = self.speaker_badge();
-                    self.upsert_utterance(TranscriptRow {
-                        utterance_id,
-                        badge,
-                        text: text.as_str().to_string(),
-                        is_partial: false,
-                        redacted: text.has_redactions(),
-                    });
+                    self.apply_transcript(utterance_id, &text, None, 0, false, ended_at_ms);
                 }
                 TranscriptEvent::Discarded { utterance_id, .. } => {
-                    self.utterances.retain(|u| u.utterance_id != utterance_id);
+                    self.remove_utterance(&utterance_id);
                 }
             },
-            MimirEvent::Guard(GuardEvent::SecretRedacted { kinds, .. }) => {
+            MimirEvent::Guard(GuardEvent::SecretRedacted { utterance_id, kinds, .. }) => {
                 let label = kinds
                     .first()
                     .copied()
@@ -191,19 +205,74 @@ impl HudStateModel {
                 while self.shield_notices.len() > 4 {
                     self.shield_notices.pop_front();
                 }
+                // v1.1 (`REQ-UI-11`): anchor a `[REDACTED:*]` guard pill inside
+                // the originating timeline block.
+                let anchor_idx = utterance_id
+                    .as_ref()
+                    .and_then(|uid| self.find_utterance(uid).map(|(bi, _)| bi))
+                    .or_else(|| self.timeline.len().checked_sub(1));
+                if let Some(bi) = anchor_idx {
+                    self.timeline[bi].push_redaction_pill(label.to_string());
+                    self.advance_render(self.last_event_ms);
+                }
             }
             MimirEvent::ContextChanged(ctx) => {
                 self.context = ctx;
+                self.note_event_time(self.context.updated_at_ms);
                 self.recompute_menubar_state();
             }
-            MimirEvent::Brain(be) => match be {
-                BrainEvent::InterpretationNote { summary, .. } => {
-                    self.interpretations.push_back(summary);
-                    while self.interpretations.len() > 20 {
-                        self.interpretations.pop_front();
+            // v1.1 (`REQ-UI-09`): rail-mode reclassification for direct requests
+            // and skill invocations once the addressing decision lands.
+            MimirEvent::Addressing(dec) => {
+                self.addressing_log
+                    .push((dec.utterance_id.clone(), dec.classification));
+                while self.addressing_log.len() > 256 {
+                    self.addressing_log.remove(0);
+                }
+                if let Some((bi, _)) = self.find_utterance(&dec.utterance_id) {
+                    let block = &mut self.timeline[bi];
+                    if dec.matched_skill_id.is_some() {
+                        block.mode = TimelineMode::Skill;
+                    } else if dec.classification == AddressingClass::DirectToMimir {
+                        block.mode = TimelineMode::ToMimir;
                     }
                 }
+            }
+            MimirEvent::Brain(be) => match be {
+                BrainEvent::BlockRefined {
+                    block_id,
+                    utterance_ids,
+                    running_summary,
+                    state,
+                    revision,
+                } => {
+                    // v1.1 (`REQ-BRN-08`): progressive Tinted Inset refresh,
+                    // anchored to the block the coalesced utterances live in.
+                    let at = self.last_event_ms;
+                    let idx = self.ensure_block_for_anchor(Some(&block_id), &utterance_ids, at);
+                    let block = &mut self.timeline[idx];
+                    if at > block.last_activity_ms {
+                        block.last_activity_ms = at;
+                    }
+                    block.summary = Some(BlockSummary {
+                        text: running_summary.as_str().to_string(),
+                        state,
+                        revision,
+                    });
+                    self.advance_render(at);
+                }
+                BrainEvent::InterpretationNote {
+                    utterance_ids,
+                    summary,
+                    ..
+                } => {
+                    let at = self.last_event_ms;
+                    let idx = self.ensure_block_for_anchor(None, &utterance_ids, at);
+                    self.timeline[idx].push_note(summary);
+                    self.advance_render(at);
+                }
                 BrainEvent::AdhdReelUpdated(reel) => {
+                    self.note_event_time(reel.updated_at_ms);
                     if !reel.where_we_came_from.is_empty()
                         && self.breadcrumb_history.back() != Some(&reel.where_we_came_from)
                     {
@@ -215,35 +284,85 @@ impl HudStateModel {
                     }
                     self.adhd_reel = reel;
                 }
-                BrainEvent::ContextItemsSurfaced { items, .. } => {
-                    for item in items {
-                        if !self.context_cards.iter().any(|c| c.id == item.id) {
-                            self.context_cards.push_front(item);
-                        }
-                    }
-                    while self.context_cards.len() > 12 {
-                        self.context_cards.pop_back();
-                    }
+                BrainEvent::ContextItemsSurfaced {
+                    utterance_ids,
+                    items,
+                    ..
+                } => {
+                    // v1.1 (`REQ-UI-11`): context chips anchored inside the
+                    // block whose utterances surfaced them.
+                    let at = self.last_event_ms;
+                    let idx = self.ensure_block_for_anchor(None, &utterance_ids, at);
+                    self.timeline[idx].push_chips(items);
+                    self.advance_render(at);
                 }
-                BrainEvent::AssistantResponseComplete { markdown, .. } => {
-                    self.assistant_replies.push_back(markdown);
-                    while self.assistant_replies.len() > 15 {
-                        self.assistant_replies.pop_front();
+                BrainEvent::AssistantStreamDelta {
+                    interaction_id,
+                    delta_text,
+                } => {
+                    // v1.1 (`REQ-UI-11`, `AC-043`): stream the reply in-place
+                    // inside its originating block.
+                    let at = self.last_event_ms;
+                    let idx = self
+                        .block_for_interaction(&interaction_id)
+                        .or_else(|| self.recent_direct_block_index())
+                        .unwrap_or_else(|| self.open_block(TimelineMode::ToMimir, at));
+                    let block = &mut self.timeline[idx];
+                    if !matches!(block.mode, TimelineMode::ToMimir | TimelineMode::Skill) {
+                        // Assistant replies only follow direct requests.
+                        block.mode = TimelineMode::ToMimir;
                     }
+                    block.stream_delta(interaction_id, &delta_text);
+                    if at > block.last_activity_ms {
+                        block.last_activity_ms = at;
+                    }
+                    self.advance_render(at);
+                }
+                BrainEvent::AssistantResponseComplete {
+                    interaction_id,
+                    markdown,
+                    ..
+                } => {
+                    let at = self.last_event_ms;
+                    let idx = self
+                        .block_for_interaction(&interaction_id)
+                        .or_else(|| self.recent_direct_block_index())
+                        .unwrap_or_else(|| self.open_block(TimelineMode::ToMimir, at));
+                    let block = &mut self.timeline[idx];
+                    block.complete_reply(interaction_id, &markdown);
+                    if at > block.last_activity_ms {
+                        block.last_activity_ms = at;
+                    }
+                    self.advance_render(at);
                 }
                 BrainEvent::ClarificationRequested(prompt) => {
                     self.active_prompt = Some(prompt);
                     self.recompute_menubar_state();
                 }
-                _ => {}
+                BrainEvent::BatchStarted { .. } => {}
             },
             MimirEvent::Skill(SkillEvent::SkillCompleted {
                 skill_id, summary, ..
             }) => {
-                self.skill_pills.push_back(SkillPillRow { skill_id, summary });
+                self.skill_pills.push_back(SkillPillRow {
+                    skill_id: skill_id.clone(),
+                    summary: summary.clone(),
+                });
                 while self.skill_pills.len() > 15 {
                     self.skill_pills.pop_front();
                 }
+                // v1.1 (`REQ-UI-11`): skill ribbon anchored inside the living
+                // (or most recent direct) block.
+                let at = self.last_event_ms;
+                let anchored = self
+                    .recent_direct_block_index()
+                    .or_else(|| self.timeline.len().checked_sub(1));
+                let idx = match anchored {
+                    Some(i) => i,
+                    None => self.open_block(TimelineMode::Skill, at),
+                };
+                self.timeline[idx].push_skill_ribbon(skill_id, summary);
+                self.advance_render(at);
             }
             MimirEvent::Ui(cmd) => match cmd {
                 UiCommand::SetVisibility { open, mini_mode } => {
@@ -270,20 +389,263 @@ impl HudStateModel {
         }
     }
 
-    /// Replaces in-place when `UtteranceId` already exists as a streaming partial (`AC-024`).
-    fn upsert_utterance(&mut self, row: TranscriptRow) {
-        if let Some(existing) = self
-            .utterances
-            .iter_mut()
+    // ─────────────────────────────────────────────────────────────────────────
+    // v1.1 Option D Timeline Rail model (`REQ-UI-09`–`REQ-UI-12`)
+    // ─────────────────────────────────────────────────────────────────────────
+
+    /// Tracks the newest event timestamp so anchorless events (e.g.
+    /// `BlockRefined`) can still drive the render frame gate.
+    fn note_event_time(&mut self, at_ms: i64) {
+        if at_ms > self.last_event_ms {
+            self.last_event_ms = at_ms;
+        }
+    }
+
+    /// Advances one coalesced render frame — only while visible, at most one
+    /// per [`RENDER_FRAME_INTERVAL_MS`] (`<= 20 Hz`, `AC-026` + `AC-042`).
+    fn advance_render(&mut self, at_ms: i64) {
+        if self.visible && self.render_gate.admit(at_ms) {
+            self.render_revision += 1;
+        }
+    }
+
+    /// Render frames driven so far (always `0` while hidden).
+    pub fn render_frames(&self) -> u64 {
+        self.render_gate.frames()
+    }
+
+    /// v1.1 (`REQ-UI-12`): the user wheeled/scrolled away from the live edge —
+    /// release smart auto-scroll and reveal the "Jump to live" cue.
+    pub fn note_user_scrolled_up(&mut self) {
+        self.follow_live_edge = false;
+    }
+
+    /// v1.1 (`REQ-UI-12`): re-pin Zone 2 to the live edge.
+    pub fn jump_to_live(&mut self) {
+        self.follow_live_edge = true;
+    }
+
+    /// Rail mode for a freshly arriving utterance: context-derived, upgraded to
+    /// `To Mimir` when its addressing classification is already known.
+    fn utterance_mode(&self, utterance_id: &UtteranceId) -> TimelineMode {
+        if let Some((_, class)) = self
+            .addressing_log
+            .iter()
             .rev()
-            .find(|u| u.utterance_id == row.utterance_id)
+            .find(|(id, _)| id == utterance_id)
         {
-            *existing = row;
+            if *class == AddressingClass::DirectToMimir {
+                return TimelineMode::ToMimir;
+            }
+        }
+        TimelineMode::from_context(self.context.mode)
+    }
+
+    /// Locates an utterance row on the rail (newest blocks first).
+    fn find_utterance(&self, utterance_id: &UtteranceId) -> Option<(usize, usize)> {
+        self.timeline
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(bi, b)| {
+                b.utterances
+                    .iter()
+                    .position(|u| &u.utterance_id == utterance_id)
+                    .map(|ui| (bi, ui))
+            })
+    }
+
+    fn block_index_by_id(&self, block_id: &str) -> Option<usize> {
+        self.timeline.iter().rposition(|b| b.block_id == block_id)
+    }
+
+    /// Newest block containing any of the anchor utterances.
+    fn block_index_for_anchors(&self, anchors: &[UtteranceId]) -> Option<usize> {
+        self.timeline
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, b)| {
+                anchors
+                    .iter()
+                    .any(|a| b.utterances.iter().any(|u| u.utterance_id == *a))
+            })
+            .map(|(i, _)| i)
+    }
+
+    /// Index of the block currently accepting coalescing utterances of `mode`.
+    fn live_block_index(&self, mode: TimelineMode, at_ms: i64) -> Option<usize> {
+        match self.timeline.back() {
+            Some(b) if b.is_live(mode, at_ms) => Some(self.timeline.len() - 1),
+            _ => None,
+        }
+    }
+
+    /// Opens a fresh block on the rail (bounded history, newest last).
+    fn open_block(&mut self, mode: TimelineMode, at_ms: i64) -> usize {
+        self.ui_block_seq += 1;
+        let block_id = format!("ui-{:06}", self.ui_block_seq);
+        self.timeline
+            .push_back(TimelineBlock::new(block_id, mode, at_ms));
+        while self.timeline.len() > MAX_TIMELINE_BLOCKS {
+            self.timeline.pop_front();
+        }
+        self.timeline.len() - 1
+    }
+
+    /// Finds (or opens) the block hosting an anchored brain event, adopting the
+    /// brain's `block_id` when the block was created UI-side from transcript
+    /// events first (`REQ-BRN-08` chronology).
+    fn ensure_block_for_anchor(
+        &mut self,
+        block_id: Option<&str>,
+        anchors: &[UtteranceId],
+        at_ms: i64,
+    ) -> usize {
+        if let Some(bid) = block_id {
+            if let Some(idx) = self.block_index_by_id(bid) {
+                return idx;
+            }
+        }
+        if let Some(idx) = self.block_index_for_anchors(anchors) {
+            if let Some(bid) = block_id {
+                self.timeline[idx].block_id = bid.to_string();
+            }
+            return idx;
+        }
+        let mode = match anchors.first().and_then(|a| {
+            self.addressing_log
+                .iter()
+                .rev()
+                .find(|(id, _)| id == a)
+                .map(|(_, c)| *c)
+        }) {
+            Some(AddressingClass::DirectToMimir) => TimelineMode::ToMimir,
+            _ => TimelineMode::from_context(self.context.mode),
+        };
+        if let Some(idx) = self.live_block_index(mode, at_ms) {
+            if let Some(bid) = block_id {
+                self.timeline[idx].block_id = bid.to_string();
+            }
+            return idx;
+        }
+        let idx = self.open_block(mode, at_ms);
+        if let Some(bid) = block_id {
+            self.timeline[idx].block_id = bid.to_string();
+        }
+        idx
+    }
+
+    /// Newest block already streaming this interaction's reply.
+    fn block_for_interaction(&self, interaction_id: &InteractionId) -> Option<usize> {
+        self.timeline
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, b)| {
+                b.assistant_replies
+                    .iter()
+                    .any(|r| r.interaction_id == *interaction_id)
+            })
+            .map(|(i, _)| i)
+    }
+
+    /// Newest `To Mimir` / `Skill` block (assistant replies anchor there).
+    fn recent_direct_block_index(&self) -> Option<usize> {
+        self.timeline
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, b)| matches!(b.mode, TimelineMode::ToMimir | TimelineMode::Skill))
+            .map(|(i, _)| i)
+    }
+
+    /// Applies a partial/final transcript event to the rail: upserts the
+    /// utterance row in place (`AC-024`) with LCP+LCS word diffing so unchanged
+    /// words stay pixel-locked while new and revised tokens de-blur
+    /// (`REQ-UI-10`, `AC-041`).
+    fn apply_transcript(
+        &mut self,
+        utterance_id: UtteranceId,
+        text: &GuardedText,
+        confirmed_prefix: Option<&GuardedText>,
+        revision: u64,
+        is_partial: bool,
+        at_ms: i64,
+    ) {
+        self.note_event_time(at_ms);
+        let words = tokenize(text.as_str());
+        let redacted = text.has_redactions();
+        let confirmed_words = confirmed_prefix
+            .map(|p| tokenize(p.as_str()).len())
+            .unwrap_or(0);
+        let badge = self.speaker_badge();
+
+        if let Some((bi, ui)) = self.find_utterance(&utterance_id) {
+            // Deterministic diffing (`REQ-UI-10`): skip duplicate stabilized
+            // revisions; `revision == 0` engines always re-diff.
+            if is_partial && revision != 0 && revision == self.timeline[bi].utterances[ui].last_revision
+            {
+                return;
+            }
+            let prev_words = std::mem::take(&mut self.timeline[bi].utterances[ui].words);
+            let block = &mut self.timeline[bi];
+            let row = &mut block.utterances[ui];
+            let mut tokens = diff_word_spans(&prev_words, &words);
+            // LocalAgreement-2 confirmed words are pixel-locked (`REQ-STT-05`).
+            for tok in tokens.iter_mut().take(confirmed_words) {
+                tok.class = TokenClass::Stable;
+            }
+            row.words = words;
+            row.tokens = tokens;
+            row.is_partial = is_partial;
+            row.redacted = redacted;
+            row.confirmed_words = confirmed_words;
+            row.last_revision = revision;
+            row.badge = badge;
+            if at_ms > block.last_activity_ms {
+                block.last_activity_ms = at_ms;
+            }
+            self.advance_render(at_ms);
             return;
         }
-        self.utterances.push_back(row);
-        while self.utterances.len() > 150 {
-            self.utterances.pop_front();
+
+        // First sight: open (or coalesce into) the living block for this mode.
+        let mode = self.utterance_mode(&utterance_id);
+        let idx = match self.live_block_index(mode, at_ms) {
+            Some(i) => i,
+            None => self.open_block(mode, at_ms),
+        };
+        let mut tokens = diff_word_spans(&[], &words);
+        // LocalAgreement-2 confirmed words are pixel-locked (`REQ-STT-05`).
+        for tok in tokens.iter_mut().take(confirmed_words) {
+            tok.class = TokenClass::Stable;
+        }
+        let block = &mut self.timeline[idx];
+        block.utterances.push(timeline::BlockUtterance {
+            utterance_id,
+            badge,
+            tokens,
+            words,
+            confirmed_words,
+            is_partial,
+            redacted,
+            last_revision: revision,
+        });
+        if at_ms > block.last_activity_ms {
+            block.last_activity_ms = at_ms;
+        }
+        self.advance_render(at_ms);
+    }
+
+    /// Removes a hallucination-filtered / quarantined utterance row; drops the
+    /// block if it becomes empty (`AC-024` continuity on the rail).
+    fn remove_utterance(&mut self, utterance_id: &UtteranceId) {
+        if let Some((bi, ui)) = self.find_utterance(utterance_id) {
+            self.timeline[bi].utterances.remove(ui);
+            if !self.timeline[bi].has_content() {
+                self.timeline.remove(bi);
+            }
         }
     }
 
@@ -699,6 +1061,7 @@ fn MimirHudApp() -> Element {
     let tray_quit_key = tray_handle.clone();
     let win_drag = win.clone();
     let bus_send = bus.clone();
+    let bus_send_key = bus.clone();
 
     rsx! {
         div {
@@ -938,31 +1301,24 @@ fn MimirHudApp() -> Element {
                 }
             }
 
-            // ── ZONE 2: Scrollable Live Interpretation, Skills & Transcript Stream ──
+            // ── ZONE 2: Option D Timeline Rail — chronological statement blocks with
+            //    Tinted Inset running summaries (`SPEC-07` §5.1, `REQ-UI-09`–`REQ-UI-12`) ──
             if !snap.mini_mode {
                 div {
-                    style: "display: flex; gap: 6px; padding: 6px 12px; border-bottom: 1px solid rgba(148,163,184,0.12); font-size: 11px; flex-shrink: 0;",
-                    for (tab, label) in [
-                        (StreamFilterTab::All, "All"),
-                        (StreamFilterTab::Transcript, "Transcript"),
-                        (StreamFilterTab::Context, "Context"),
-                        (StreamFilterTab::Skills, "Skills"),
-                    ] {
-                        button {
-                            key: "{label}",
-                            style: if snap.active_tab == tab {
-                                "background: rgba(56,189,248,0.2); color: #38bdf8; border: none; border-radius: 6px; padding: 3px 8px; cursor: pointer;"
-                            } else {
-                                "background: transparent; color: #94a3b8; border: none; border-radius: 6px; padding: 3px 8px; cursor: pointer;"
-                            },
-                            onclick: move |_| hud.write().active_tab = tab,
-                            "{label}"
+                    style: "flex: 1; overflow-y: auto; padding: 8px 10px 2px 8px; display: flex; flex-direction: column; gap: 7px; font-size: 12.5px;",
+                    onwheel: move |evt| {
+                        // v1.1 (`REQ-UI-12`): scrolling up releases smart auto-scroll.
+                        if evt.delta().strip_units().y < 0.0 {
+                            hud.write().note_user_scrolled_up();
                         }
-                    }
-                }
+                    },
 
-                div {
-                    style: "flex: 1; overflow-y: auto; padding: 10px 12px; display: flex; flex-direction: column; gap: 8px; font-size: 12.5px;",
+                    // Soft De-Blur stylesheet (`REQ-UI-10`) — keyframes plus the
+                    // automatic `prefers-reduced-motion` opacity-only fallback.
+                    div {
+                        style: "display: none;",
+                        dangerous_inner_html: format!("<style>{SOFT_DEBLUR_CSS}</style>"),
+                    },
 
                     for notice in snap.shield_notices.iter() {
                         div {
@@ -971,78 +1327,169 @@ fn MimirHudApp() -> Element {
                         }
                     }
 
-                    if matches!(snap.active_tab, StreamFilterTab::All | StreamFilterTab::Context) {
-                        for card in snap.context_cards.iter().take(4) {
-                            {
-                                let target_clone = card.open_target.clone();
-                                let bus_open = bus.clone();
-                                let snip = if snap.screen_share_safe {
-                                    "Preview hidden (Screen-Share Safe Mode)".to_string()
+                    // One row per coalesced timeline block: 40px gutter + 2px rail + content.
+                    for (b_idx, block) in snap.timeline.iter().enumerate() {
+                        div {
+                            key: "{block.block_id}",
+                            style: "display: flex; gap: 8px;",
+                            div {
+                                style: "width: {TIMELINE_GUTTER_WIDTH_PX}px; flex-shrink: 0; font-family: 'SF Mono', Menlo, monospace; \
+                                        font-size: 10px; color: #64748b; text-align: right; padding-top: 3px;",
+                                "{format_gutter_timestamp(block.started_at_ms)}"
+                            }
+                            div {
+                                class: if block.mode == TimelineMode::MutedAside
+                                    && b_idx + 1 == snap.timeline.len()
+                                {
+                                    "m-rail-live".to_string()
                                 } else {
-                                    card.snippet.as_str().to_string()
-                                };
-                                rsx! {
+                                    String::new()
+                                },
+                                style: "width: {TIMELINE_RAIL_WIDTH_PX}px; flex-shrink: 0; border-radius: 1px; \
+                                        background: {block.mode.rail_color()}; align-self: stretch;",
+                            }
+                            div {
+                                class: if block.summary.as_ref().map(|s| s.is_settled()).unwrap_or(false) {
+                                    "m-settled".to_string()
+                                } else {
+                                    String::new()
+                                },
+                                style: "flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 4px;",
+
+                                // Tinted Inset running summary directly above the transcription (`REQ-UI-10`).
+                                if let Some(summary) = block.summary.clone() {
                                     div {
-                                        key: "{card.id}",
-                                        style: "padding: 8px 10px; border-radius: 8px; background: rgba(30, 41, 59, 0.9); border: 1px solid rgba(56, 189, 248, 0.22); cursor: pointer;",
-                                        onclick: move |_| {
-                                            bus_open.publish(MimirEvent::Ui(UiCommand::OpenContextTarget(target_clone.clone())));
+                                        style: "padding: 5px 8px; border-radius: 7px; \
+                                                border: 1px solid {block.mode.tint_border()}; \
+                                                background: {block.mode.tint_fill()}; font-size: 11.5px; color: #e2e8f0;",
+                                        span {
+                                            style: "font-weight: 700; color: {block.mode.rail_color()}; font-size: 10px; margin-right: 5px;",
+                                            "{summary.badge()}"
+                                        }
+                                        "{summary.text}"
+                                    }
+                                }
+
+                                // Live transcription rows — word-level Soft De-Blur token spans.
+                                for row in block.utterances.iter() {
+                                    div {
+                                        key: "{row.utterance_id}",
+                                        style: if row.is_partial {
+                                            "color: #f8fafc; line-height: 1.4; opacity: 0.82;"
+                                        } else {
+                                            "color: #f8fafc; line-height: 1.4;"
                                         },
                                         div {
-                                            style: "display: flex; justify-content: space-between; font-weight: 600; color: #7dd3fc; font-size: 12px;",
-                                            span { "📎 {card.title}" }
-                                            span { "↗" }
+                                            style: "font-size: 10px; font-weight: 600; color: #94a3b8; margin-bottom: 1px;",
+                                            "{row.badge}"
+                                            if row.is_partial { " · live…" }
                                         }
                                         div {
-                                            style: "color: #94a3b8; font-size: 11px; margin-top: 3px;",
-                                            "{snip}"
+                                            for (t_idx, tok) in row.tokens.iter().enumerate() {
+                                                span {
+                                                    key: "{t_idx}",
+                                                    class: if tok.redacted {
+                                                        "m-tok m-redact".to_string()
+                                                    } else {
+                                                        match tok.class {
+                                                            TokenClass::Stable => "m-tok m-stable".to_string(),
+                                                            TokenClass::Entering => "m-tok m-enter".to_string(),
+                                                            TokenClass::Revised => "m-tok m-rev".to_string(),
+                                                        }
+                                                    },
+                                                    "{tok.word} "
+                                                }
+                                            }
                                         }
+                                    }
+                                }
+
+                                // `✦ Mimir noticed` interpretation notes anchored in-place.
+                                for note in block.interpretation_notes.iter() {
+                                    div {
+                                        style: "font-size: 11px; color: #a78bfa;",
+                                        "✦ Mimir noticed: {note}"
+                                    }
+                                }
+
+                                // Context chips anchored to the utterances that surfaced them.
+                                for chip in block.context_chips.iter() {
+                                    {
+                                        let target_clone = chip.open_target.clone();
+                                        let bus_open = bus.clone();
+                                        let snip = if snap.screen_share_safe {
+                                            "Preview hidden (Screen-Share Safe Mode)".to_string()
+                                        } else {
+                                            chip.snippet.as_str().to_string()
+                                        };
+                                        rsx! {
+                                            div {
+                                                key: "{chip.id}",
+                                                style: "padding: 5px 8px; border-radius: 7px; background: rgba(30, 41, 59, 0.9); \
+                                                        border: 1px solid rgba(56, 189, 248, 0.22); cursor: pointer; font-size: 11.5px;",
+                                                onclick: move |_| {
+                                                    bus_open.publish(MimirEvent::Ui(UiCommand::OpenContextTarget(target_clone.clone())));
+                                                },
+                                                span { style: "font-weight: 600; color: #7dd3fc;", "📎 {chip.title} ↗" }
+                                                div { style: "color: #94a3b8; font-size: 10.5px; margin-top: 2px;", "{snip}" }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Skill ribbons anchored in-place (`REQ-UI-11`).
+                                for (skill_id, skill_summary) in block.skill_ribbons.iter() {
+                                    div {
+                                        key: "{skill_id}",
+                                        style: "padding: 5px 8px; border-radius: 7px; background: rgba(16, 185, 129, 0.14); \
+                                                border: 1px solid rgba(16, 185, 129, 0.28); font-size: 11.5px;",
+                                        span { style: "font-weight: 600; color: #34d399;", "⚡ {skill_id}" }
+                                        span { style: "color: #e2e8f0;", " — {skill_summary}" }
+                                    }
+                                }
+
+                                // `[REDACTED:*]` guard pills anchored in-place (`REQ-UI-11`).
+                                for pill in block.redaction_pills.iter() {
+                                    span {
+                                        key: "{pill}",
+                                        class: "m-tok m-redact".to_string(),
+                                        style: "margin-right: 4px; align-self: flex-start;",
+                                        "{pill}"
+                                    }
+                                }
+
+                                // Streamed assistant replies anchored in their originating block (`AC-043`).
+                                for reply in block.assistant_replies.iter() {
+                                    div {
+                                        key: "{reply.interaction_id}",
+                                        style: "padding: 6px 9px; border-radius: 8px; background: rgba(56, 189, 248, 0.12); \
+                                                border-left: 2px solid #38bdf8; color: #f1f5f9; white-space: pre-wrap; font-size: 12px;",
+                                        div {
+                                            style: "font-size: 10px; font-weight: 700; color: #38bdf8; margin-bottom: 2px;",
+                                            if reply.complete { "🤖 MIMIR" } else { "🤖 MIMIR · streaming…" }
+                                        }
+                                        "{reply.streamed_text}"
                                     }
                                 }
                             }
                         }
                     }
 
-                    if matches!(snap.active_tab, StreamFilterTab::All | StreamFilterTab::Skills) {
-                        for pill in snap.skill_pills.iter() {
-                            div {
-                                style: "padding: 7px 10px; border-radius: 8px; background: rgba(16, 185, 129, 0.14); border: 1px solid rgba(16, 185, 129, 0.28);",
-                                div { style: "font-size: 11px; font-weight: 600; color: #34d399;", "⚡ SKILL · {pill.skill_id}" }
-                                div { style: "font-size: 12px; color: #e2e8f0; margin-top: 2px;", "{pill.summary}" }
-                            }
-                        }
-                    }
+                    // Live-edge anchor target for the smart auto-scroll jump cue (`REQ-UI-12`).
+                    div { id: "mimir-live-edge", style: "height: 1px; flex-shrink: 0;" }
+                }
 
-                    if matches!(snap.active_tab, StreamFilterTab::All | StreamFilterTab::Transcript) {
-                        for note in snap.interpretations.iter().rev().take(2).rev() {
-                            div {
-                                style: "font-size: 11px; color: #a78bfa;",
-                                "✦ Mimir organized: {note}"
-                            }
-                        }
-                        for row in snap.utterances.iter() {
-                            div {
-                                key: "{row.utterance_id}",
-                                style: if row.is_partial {
-                                    "padding: 6px 8px; border-radius: 8px; background: rgba(255,255,255,0.03); opacity: 0.78;"
-                                } else {
-                                    "padding: 6px 8px; border-radius: 8px; background: rgba(255,255,255,0.05);"
-                                },
-                                div {
-                                    style: "font-size: 10px; font-weight: 600; color: #94a3b8; margin-bottom: 2px;",
-                                    "{row.badge}"
-                                    if row.is_partial { " · live…" }
-                                }
-                                div { style: "color: #f8fafc; line-height: 1.38;", "{row.text}" }
-                            }
-                        }
-                        for reply in snap.assistant_replies.iter() {
-                            div {
-                                style: "padding: 8px 10px; border-radius: 8px; background: rgba(56, 189, 248, 0.12); border-left: 3px solid #38bdf8;",
-                                div { style: "font-size: 10px; font-weight: 700; color: #38bdf8; margin-bottom: 3px;", "🤖 MIMIR" }
-                                div { style: "color: #f1f5f9; white-space: pre-wrap;", "{reply}" }
-                            }
-                        }
+                // `↓ Jump to live` cue once the user scrolls away from the live edge (`REQ-UI-12`).
+                if !snap.follow_live_edge && !snap.timeline.is_empty() {
+                    a {
+                        href: "#mimir-live-edge",
+                        onclick: move |_| {
+                            hud.write().jump_to_live();
+                        },
+                        style: "margin: 2px 10px 4px 58px; align-self: flex-start; background: rgba(56, 189, 248, 0.18); \
+                                color: #7dd3fc; border: 1px solid rgba(56, 189, 248, 0.35); border-radius: 999px; \
+                                padding: 3px 10px; font-size: 11px; text-decoration: none; cursor: pointer; flex-shrink: 0;",
+                        "↓ Jump to live"
                     }
                 }
 
@@ -1082,7 +1529,7 @@ fn MimirHudApp() -> Element {
                     }
                 }
 
-                // Quiet text input fallback
+                // Quiet text input fallback — Enter-to-send (`REQ-UI-11`)
                 div {
                     style: "padding: 6px 10px; border-top: 1px solid rgba(148,163,184,0.14); display: flex; gap: 6px; flex-shrink: 0;",
                     input {
@@ -1091,6 +1538,15 @@ fn MimirHudApp() -> Element {
                         placeholder: "Ask Mimir or type 'Mimir, show me...'",
                         value: "{input_draft}",
                         oninput: move |e| input_draft.set(e.value()),
+                        onkeydown: move |evt| {
+                            if evt.key() == Key::Enter {
+                                let text = input_draft.read().trim().to_string();
+                                if !text.is_empty() {
+                                    input_draft.set(String::new());
+                                    bus_send_key.publish(MimirEvent::Ui(UiCommand::SubmitTextPrompt { raw_text: text }));
+                                }
+                            }
+                        },
                     }
                     button {
                         style: "background: #0284c7; color: white; border: none; border-radius: 7px; padding: 5px 10px; font-size: 12px; cursor: pointer;",
@@ -1144,7 +1600,62 @@ fn MimirHudApp() -> Element {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mimir_core::GuardedText;
+    use mimir_core::{
+        AddressingDecision, BlockRefinementState, ContextItem, ContextSource, DiscardReason,
+        GuardedText, OpenTarget,
+    };
+
+    fn gt(s: &str) -> GuardedText {
+        GuardedText::__new_from_speech_guard(s.to_string(), Vec::new())
+    }
+
+    fn partial(
+        uid: &UtteranceId,
+        text: &str,
+        confirmed: &str,
+        revision: u64,
+        at_ms: i64,
+    ) -> MimirEvent {
+        MimirEvent::Transcript(TranscriptEvent::Partial {
+            utterance_id: uid.clone(),
+            text: gt(text),
+            confirmed_prefix: gt(confirmed),
+            volatile_tail: GuardedText::default(),
+            revision,
+            emitted_at_ms: at_ms,
+        })
+    }
+
+    fn final_evt(uid: &UtteranceId, text: &str, at_ms: i64) -> MimirEvent {
+        MimirEvent::Transcript(TranscriptEvent::Final {
+            utterance_id: uid.clone(),
+            text: gt(text),
+            quarantined_secret: false,
+            language: "en".to_string(),
+            words: Vec::new(),
+            started_at_ms: at_ms - 500,
+            ended_at_ms: at_ms,
+            audio_path: None,
+            engine_id: "parakeet-coreml".to_string(),
+            inference_ms: 15,
+        })
+    }
+
+    fn block_refined(
+        block_id: &str,
+        anchors: &[UtteranceId],
+        summary: &str,
+        state: BlockRefinementState,
+        revision: u64,
+    ) -> MimirEvent {
+        MimirEvent::Brain(BrainEvent::BlockRefined {
+            block_id: block_id.to_string(),
+            utterance_ids: anchors.to_vec(),
+            running_summary: gt(summary),
+            state,
+            revision,
+        })
+    }
 
     #[test]
     fn replaces_streaming_partials_in_place_and_suppresses_hidden_telemetry_ac024_ac026() {
@@ -1166,38 +1677,24 @@ mod tests {
             mini_mode: false,
         }));
         let uid = UtteranceId::new();
-        let partial_gt = GuardedText::__new_from_speech_guard("Mimir show".to_string(), Vec::new());
-        let final_gt = GuardedText::__new_from_speech_guard(
-            "Mimir, show me Dioxus docs.".to_string(),
-            Vec::new(),
-        );
+        hud.apply_event(partial(&uid, "Mimir show", "", 1, 100));
+        hud.apply_event(partial(&uid, "Mimir, show me Dioxus docs.", "Mimir, show me", 2, 160));
+        assert_eq!(hud.timeline.len(), 1);
+        assert_eq!(hud.timeline[0].utterances.len(), 1);
+        assert!(hud.timeline[0].utterances[0].is_partial);
 
-        hud.apply_event(MimirEvent::Transcript(TranscriptEvent::Partial {
-            utterance_id: uid.clone(),
-            text: partial_gt,
-            confirmed_prefix: GuardedText::default(),
-            volatile_tail: GuardedText::default(),
-            revision: 0,
-            emitted_at_ms: 100,
-        }));
-        assert_eq!(hud.utterances.len(), 1);
-        assert!(hud.utterances[0].is_partial);
-
-        hud.apply_event(MimirEvent::Transcript(TranscriptEvent::Final {
-            utterance_id: uid,
-            text: final_gt,
-            quarantined_secret: false,
-            language: "en".to_string(),
-            words: Vec::new(),
-            started_at_ms: 0,
-            ended_at_ms: 500,
-            audio_path: None,
-            engine_id: "parakeet-coreml".to_string(),
-            inference_ms: 15,
-        }));
-        assert_eq!(hud.utterances.len(), 1);
-        assert!(!hud.utterances[0].is_partial);
-        assert_eq!(hud.utterances[0].text, "Mimir, show me Dioxus docs.");
+        hud.apply_event(final_evt(&uid, "Mimir, show me Dioxus docs.", 500));
+        assert_eq!(hud.timeline.len(), 1);
+        assert_eq!(hud.timeline[0].utterances.len(), 1);
+        assert!(!hud.timeline[0].utterances[0].is_partial);
+        let row = &hud.timeline[0].utterances[0];
+        let joined = row
+            .tokens
+            .iter()
+            .map(|t| t.word.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_eq!(joined, "Mimir, show me Dioxus docs.");
 
         // Verify all 8 menu bar icon states generate valid 32x32 RGBA buffers (`AC-023`).
         for state in [
@@ -1217,5 +1714,343 @@ mod tests {
                 let _icon = build_menubar_rgba_icon(state);
             }
         }
+    }
+
+    /// AC-040 (`REQ-UI-09`): Zone 2 renders one chronological timeline —
+    /// consecutive same-mode utterances within `< 4.0 s` coalesce into one
+    /// block; pauses and mode shifts advance the rail downward with
+    /// mode-colored `2 px` rails beside a `40 px` monospace timestamp gutter.
+    #[test]
+    fn timeline_rail_coalesces_blocks_and_semantic_modes_ac040() {
+        let mut hud = HudStateModel::default();
+        hud.apply_event(MimirEvent::Ui(UiCommand::SetVisibility {
+            open: true,
+            mini_mode: false,
+        }));
+
+        // Ambient solo speech: two statements within the 4.0 s window coalesce.
+        let u1 = UtteranceId::new();
+        let u2 = UtteranceId::new();
+        hud.apply_event(final_evt(&u1, "Aligning the Panther Lake QBR with Q3 enablement", 600_000));
+        hud.apply_event(final_evt(&u2, "so the rack arrives in time", 602_500));
+        assert_eq!(hud.timeline.len(), 1, "same mode + <4.0s gap coalesces");
+        assert_eq!(hud.timeline[0].utterances.len(), 2);
+        assert_eq!(hud.timeline[0].mode, TimelineMode::Ambient);
+
+        // A >= 4.0 s pause settles the entry and advances the rail downward.
+        let u3 = UtteranceId::new();
+        hud.apply_event(final_evt(&u3, "New statement after a pause", 620_000));
+        assert_eq!(hud.timeline.len(), 2);
+        assert!(hud.timeline[0].started_at_ms <= hud.timeline[1].started_at_ms);
+        assert_ne!(hud.timeline[0].block_id, hud.timeline[1].block_id);
+
+        // Mode shifts always split: in-meeting speech gets the emerald rail.
+        hud.apply_event(MimirEvent::ContextChanged(SituationalContext {
+            mode: ContextMode::InMeetingUnmuted,
+            updated_at_ms: 621_000,
+            ..SituationalContext::default()
+        }));
+        let u4 = UtteranceId::new();
+        hud.apply_event(final_evt(&u4, "Welcome everyone", 621_500));
+        assert_eq!(hud.timeline.len(), 3);
+        assert_eq!(hud.timeline[2].mode, TimelineMode::InMeeting);
+        assert_eq!(hud.timeline[2].mode.rail_color(), "#10b981");
+
+        // Muted aside gets the amber rail.
+        hud.apply_event(MimirEvent::ContextChanged(SituationalContext {
+            mode: ContextMode::InMeetingMuted,
+            updated_at_ms: 622_000,
+            ..SituationalContext::default()
+        }));
+        let u5 = UtteranceId::new();
+        hud.apply_event(final_evt(&u5, "private note to self", 622_500));
+        assert_eq!(hud.timeline.len(), 4);
+        assert_eq!(hud.timeline[3].mode, TimelineMode::MutedAside);
+        assert_eq!(hud.timeline[3].mode.rail_color(), "#f59e0b");
+
+        // 40 px monospace gutter + 2 px rail geometry (`REQ-UI-09`).
+        assert_eq!(TIMELINE_GUTTER_WIDTH_PX, 40);
+        assert_eq!(TIMELINE_RAIL_WIDTH_PX, 2);
+        assert_eq!(format_gutter_timestamp(hud.timeline[0].started_at_ms), "00:10");
+    }
+
+    /// AC-041 (`REQ-UI-10`): word-level LCP+LCS diffing — unchanged words stay
+    /// pixel-locked (`Stable`), newly spoken words de-blur in (`Entering`), and
+    /// revised spans animate as targeted revisions (`Revised`).
+    #[test]
+    fn soft_deblur_word_diff_locks_unchanged_tokens_ac041() {
+        let mut hud = HudStateModel::default();
+        hud.apply_event(MimirEvent::Ui(UiCommand::SetVisibility {
+            open: true,
+            mini_mode: false,
+        }));
+        let uid = UtteranceId::new();
+
+        // Fresh words de-blur in; the LocalAgreement-2 confirmed prefix locks.
+        hud.apply_event(partial(&uid, "push it to", "push", 1, 1_000));
+        let row = &hud.timeline[0].utterances[0];
+        assert_eq!(row.tokens[0].class, TokenClass::Stable);
+        assert_eq!(row.tokens[1].class, TokenClass::Entering);
+        assert_eq!(row.tokens[2].class, TokenClass::Entering);
+
+        // Pure append: prefix locked, tail enters softly.
+        hud.apply_event(partial(&uid, "push it to Desember fifth", "push it to", 2, 1_060));
+        let row = &hud.timeline[0].utterances[0];
+        assert_eq!(row.tokens[3].class, TokenClass::Entering);
+        assert_eq!(row.tokens[4].class, TokenClass::Entering);
+
+        // Phonetic mid-utterance revision: only the corrected word animates.
+        hud.apply_event(partial(&uid, "push it to December fifth please", "push it to", 3, 1_200));
+        let row = &hud.timeline[0].utterances[0];
+        let classes: Vec<TokenClass> = row.tokens.iter().map(|t| t.class).collect();
+        assert_eq!(
+            classes,
+            vec![
+                TokenClass::Stable,
+                TokenClass::Stable,
+                TokenClass::Stable,
+                TokenClass::Revised,
+                TokenClass::Stable,
+                TokenClass::Entering,
+            ],
+            "unchanged words stay pixel-locked; only the revision de-blurs"
+        );
+
+        // Redacted tokens always render as pills (`REQ-UI-11`).
+        let u2 = UtteranceId::new();
+        hud.apply_event(partial(&u2, "my PIN is [REDACTED:PIN]", "", 1, 2_000));
+        let row = &hud.timeline[0].utterances[1];
+        assert!(!row.tokens[2].redacted);
+        assert!(row.tokens[3].redacted);
+    }
+
+    /// AC-042 (`REQ-UI-10`): render updates coalesce to `<= 20 Hz`, and a
+    /// hidden HUD drives exactly `0` frames (`AC-026`).
+    #[test]
+    fn render_frames_coalesce_to_20hz_and_hidden_is_zero_ac042_ac026() {
+        // Hidden HUD: zero render frames regardless of event storms.
+        let mut hud = HudStateModel::default();
+        let uid = UtteranceId::new();
+        for i in 0..10 {
+            hud.apply_event(partial(&uid, "storm of partials", "", i + 1, 1_000 + i as i64 * 4));
+        }
+        assert_eq!(hud.render_frames(), 0, "hidden HUD drives 0 frames");
+        assert_eq!(hud.render_revision, 0);
+
+        // Visible HUD: 10 rapid partials inside one 50 ms window coalesce to 1 frame.
+        hud.apply_event(MimirEvent::Ui(UiCommand::SetVisibility {
+            open: true,
+            mini_mode: false,
+        }));
+        for i in 0..10 {
+            hud.apply_event(partial(&uid, "storm of partials again", "", 100 + i, 2_000 + i as i64 * 4));
+        }
+        assert_eq!(hud.render_frames(), 1, "bursty partials batch into one frame");
+        assert_eq!(hud.render_revision, 1);
+
+        // Sustained 2 ms event storms stay capped at <= 20 Hz.
+        for i in 0..500 {
+            hud.apply_event(partial(&uid, "sustained stream", "", 1_000 + i, 3_000 + i as i64 * 2));
+        }
+        assert!(
+            hud.render_frames() <= 22 && hud.render_frames() >= 20,
+            "frames: {}",
+            hud.render_frames()
+        );
+    }
+
+    /// AC-044 (UI side, `REQ-BRN-08`): the Tinted Inset tracks the progressive
+    /// block summary through `Forming` -> `Refining` -> `Settled` with badge
+    /// transitions and settled recession.
+    #[test]
+    fn tinted_inset_running_summary_forming_refining_settled_ac044() {
+        let mut hud = HudStateModel::default();
+        hud.apply_event(MimirEvent::Ui(UiCommand::SetVisibility {
+            open: true,
+            mini_mode: false,
+        }));
+        let u1 = UtteranceId::new();
+        let u2 = UtteranceId::new();
+        hud.apply_event(final_evt(&u1, "Let's keep the dry run on Tuesday afternoon", 10_000));
+        hud.apply_event(final_evt(&u2, "actually no, push it to October fifth", 12_000));
+
+        // Forming: first-pass digest on block open, anchored by utterance ids.
+        hud.apply_event(block_refined(
+            "blk-000001",
+            std::slice::from_ref(&u1),
+            "Dry run Tuesday afternoon",
+            BlockRefinementState::Forming,
+            1,
+        ));
+        assert_eq!(hud.timeline.len(), 1);
+        assert_eq!(hud.timeline[0].block_id, "blk-000001", "brain block id adopted");
+        let summary = hud.timeline[0].summary.as_ref().unwrap();
+        assert_eq!(summary.text, "Dry run Tuesday afternoon");
+        assert_eq!(summary.badge(), "✦ Refining…");
+        assert!(!summary.is_settled());
+
+        // Refining: mid-thought self-correction rewrites the inset in place.
+        hud.apply_event(block_refined(
+            "blk-000001",
+            &[u1.clone(), u2.clone()],
+            "Revised: push it to October fifth",
+            BlockRefinementState::Refining,
+            2,
+        ));
+        let summary = hud.timeline[0].summary.as_ref().unwrap();
+        assert_eq!(summary.text, "Revised: push it to October fifth");
+        assert_eq!(summary.badge(), "✦ Updated");
+        assert_eq!(summary.revision, 2);
+
+        // Settled: the statement locks and the block recedes.
+        hud.apply_event(block_refined(
+            "blk-000001",
+            &[u2],
+            "Push the dry run to October 5th",
+            BlockRefinementState::Settled,
+            3,
+        ));
+        let summary = hud.timeline[0].summary.as_ref().unwrap();
+        assert_eq!(summary.badge(), "✦ Summary");
+        assert!(summary.is_settled());
+
+        // A later statement gets its own inset; chronology preserved.
+        let u3 = UtteranceId::new();
+        hud.apply_event(final_evt(&u3, "totally different topic", 30_000));
+        hud.apply_event(block_refined(
+            "blk-000002",
+            &[u3],
+            "Different topic",
+            BlockRefinementState::Forming,
+            1,
+        ));
+        assert_eq!(hud.timeline.len(), 2);
+        assert_ne!(
+            hud.timeline[0].summary.as_ref().unwrap().badge(),
+            hud.timeline[1].summary.as_ref().unwrap().badge()
+        );
+    }
+
+    /// AC-043 (`REQ-UI-11`): context chips, skill ribbons, redaction pills,
+    /// and streamed assistant replies anchor chronologically inside their
+    /// originating timeline block.
+    #[test]
+    fn anchors_chips_ribbons_pills_and_streams_chronologically_ac043() {
+        let mut hud = HudStateModel::default();
+        hud.apply_event(MimirEvent::Ui(UiCommand::SetVisibility {
+            open: true,
+            mini_mode: false,
+        }));
+        let u1 = UtteranceId::new();
+        hud.apply_event(final_evt(&u1, "Mimir, pull up the Panther Lake QBR notes", 10_000));
+
+        // Addressing reclassifies the rail segment to sky (To Mimir).
+        hud.apply_event(MimirEvent::Addressing(AddressingDecision {
+            utterance_id: u1.clone(),
+            classification: AddressingClass::DirectToMimir,
+            score: 0.97,
+            matched_skill_id: None,
+            reasons: Vec::new(),
+        }));
+        assert_eq!(hud.timeline[0].mode, TimelineMode::ToMimir);
+
+        // Context chips anchor inside the originating block.
+        let item = ContextItem {
+            id: "ctx-1".to_string(),
+            source: ContextSource::Obsidian,
+            title: "Panther Lake QBR".to_string(),
+            snippet: gt("Q3 enablement notes"),
+            updated_at_ms: Some(9_000),
+            relevance_score: 0.92,
+            open_target: OpenTarget::None,
+            metadata: serde_json::json!({}),
+        };
+        hud.apply_event(MimirEvent::Brain(BrainEvent::ContextItemsSurfaced {
+            topic: "Panther Lake".to_string(),
+            utterance_ids: vec![u1.clone()],
+            items: vec![item],
+        }));
+        assert_eq!(hud.timeline[0].context_chips.len(), 1);
+        assert_eq!(hud.timeline[0].context_chips[0].title, "Panther Lake QBR");
+
+        // Skill ribbons anchor too; the flat pill list stays (harness surface).
+        hud.apply_event(MimirEvent::Skill(SkillEvent::SkillCompleted {
+            skill_id: "show-me".to_string(),
+            summary: "Surfaced 3 Obsidian hits".to_string(),
+            action_outcome: None,
+        }));
+        assert_eq!(hud.timeline[0].skill_ribbons.len(), 1);
+        assert!(hud.skill_pills.iter().any(|p| p.skill_id == "show-me"));
+
+        // Guard pills anchor to the block that uttered the secret.
+        hud.apply_event(MimirEvent::Guard(GuardEvent::SecretRedacted {
+            utterance_id: Some(u1.clone()),
+            kinds: vec![RedactionKind::PinOrOtp],
+            cooldown_armed_ms: None,
+        }));
+        assert_eq!(hud.timeline[0].redaction_pills.len(), 1);
+        assert_eq!(hud.timeline[0].redaction_pills[0], "[REDACTED:PIN]");
+        assert_eq!(hud.shield_notices.len(), 1);
+
+        // Streamed reply accumulates in-place then completes (`AC-043`).
+        let iid = InteractionId::new();
+        hud.apply_event(MimirEvent::Brain(BrainEvent::AssistantStreamDelta {
+            interaction_id: iid.clone(),
+            delta_text: "Panther ".to_string(),
+        }));
+        hud.apply_event(MimirEvent::Brain(BrainEvent::AssistantStreamDelta {
+            interaction_id: iid.clone(),
+            delta_text: "Lake Q3 alignment".to_string(),
+        }));
+        let reply = &hud.timeline[0].assistant_replies[0];
+        assert_eq!(reply.streamed_text, "Panther Lake Q3 alignment");
+        assert!(!reply.complete);
+        hud.apply_event(MimirEvent::Brain(BrainEvent::AssistantResponseComplete {
+            interaction_id: iid,
+            markdown: "Panther Lake Q3 alignment.".to_string(),
+            citations: Vec::new(),
+            proposed_actions: Vec::new(),
+        }));
+        let reply = &hud.timeline[0].assistant_replies[0];
+        assert!(reply.complete);
+        assert_eq!(reply.streamed_text, "Panther Lake Q3 alignment.");
+    }
+
+    /// `REQ-UI-12`: smart auto-scroll releases when the user scrolls up and
+    /// re-pins via "Jump to live".
+    #[test]
+    fn smart_auto_scroll_releases_and_jump_to_live_req_ui12() {
+        let mut hud = HudStateModel::default();
+        assert!(hud.follow_live_edge, "HUD starts pinned to the live edge");
+        hud.apply_event(MimirEvent::Ui(UiCommand::SetVisibility {
+            open: true,
+            mini_mode: false,
+        }));
+        let uid = UtteranceId::new();
+        hud.apply_event(final_evt(&uid, "some live speech", 10_000));
+
+        hud.note_user_scrolled_up();
+        assert!(!hud.follow_live_edge, "scrolling up releases the live edge");
+        hud.jump_to_live();
+        assert!(hud.follow_live_edge, "Jump to live re-pins the live edge");
+    }
+
+    /// Hallucination-filtered partials vanish from the rail without leaving
+    /// empty blocks behind (`AC-024` continuity).
+    #[test]
+    fn discarded_partial_removes_row_and_empty_block() {
+        let mut hud = HudStateModel::default();
+        hud.apply_event(MimirEvent::Ui(UiCommand::SetVisibility {
+            open: true,
+            mini_mode: false,
+        }));
+        let uid = UtteranceId::new();
+        hud.apply_event(partial(&uid, "hallucinated words", "", 1, 1_000));
+        assert_eq!(hud.timeline.len(), 1);
+        hud.apply_event(MimirEvent::Transcript(TranscriptEvent::Discarded {
+            utterance_id: uid,
+            reason: DiscardReason::HallucinationFiltered,
+        }));
+        assert!(hud.timeline.is_empty(), "empty block removed from the rail");
     }
 }
