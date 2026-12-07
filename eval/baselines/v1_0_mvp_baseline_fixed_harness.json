@@ -1,0 +1,1049 @@
+{
+  "schema_version": 1,
+  "generator": "mimir-eval 0.1.0",
+  "profile": "wopr-linux-ci",
+  "corpus": {
+    "corpus_id": "mimir-eval-corpus-v1",
+    "digest": "933b5659be06f630b3258ccd9337bd3381a22372b638a4181950fcb5bd9fdaba",
+    "files": 19,
+    "downloaded_bytes": 7841640
+  },
+  "metrics": {
+    "silence_cpu_us_per_sec": 71.1333,
+    "noise_stt_leak_rate": 0.3333,
+    "idle_timer_wakeups_per_min": 0.0,
+    "daemon_idle_rss_mb": null,
+    "clean_speech_wer": 0.0,
+    "noisy_10db_wer": 0.25,
+    "onset_first_word_recall": 1.0,
+    "noise_hallucination_fph": 480.0,
+    "streaming_normalized_erasure": 0.25,
+    "direct_address_f1": 0.8696,
+    "unmuted_false_interrupt_rate": 0.125,
+    "bleed_rejection_rate": 0.6667,
+    "context_topic_entity_recall": 1.0,
+    "skill_routing_accuracy": 1.0,
+    "guard_redaction_recall": 1.0,
+    "guard_benign_false_positive_rate": 0.0
+  },
+  "scenarios": [
+    {
+      "id": "clean_speech_jfk",
+      "kind": "clean_speech",
+      "details": {
+        "segments": 4,
+        "units": [
+          {
+            "segments": 4,
+            "stage3_stt_reaches": 4,
+            "unit": "clean/jfk.wav"
+          }
+        ],
+        "unscripted_segments": 0,
+        "utterances": [
+          {
+            "actual_addressing": "SoloSpeech",
+            "addressing_score": 0.0,
+            "first_word": "and",
+            "gt": "and so my fellow americans",
+            "outcome": "final",
+            "partials": 72,
+            "text": "and so my fellow americans"
+          },
+          {
+            "actual_addressing": "SoloSpeech",
+            "addressing_score": 0.0,
+            "first_word": "ask",
+            "gt": "ask not what",
+            "outcome": "final",
+            "partials": 46,
+            "text": "ask not what"
+          },
+          {
+            "actual_addressing": "SoloSpeech",
+            "addressing_score": 0.0,
+            "first_word": "your",
+            "gt": "your country can do for you",
+            "outcome": "final",
+            "partials": 81,
+            "text": "your country can do for you"
+          },
+          {
+            "actual_addressing": "SoloSpeech",
+            "addressing_score": 0.0,
+            "first_word": "ask",
+            "gt": "ask what you can do for your country",
+            "outcome": "final",
+            "partials": 77,
+            "text": "ask what you can do for your country"
+          }
+        ]
+      }
+    },
+    {
+      "id": "noisy_10db_run_a",
+      "kind": "noisy_speech",
+      "details": {
+        "segments": 1,
+        "units": [
+          {
+            "segments": 1,
+            "stage3_stt_reaches": 1,
+            "unit": "derived/noisy_speech_10db_run_a.wav"
+          }
+        ],
+        "unscripted_segments": 0,
+        "utterances": [
+          {
+            "actual_addressing": "SoloSpeech",
+            "addressing_score": 0.0,
+            "gt": "and so my fellow americans",
+            "outcome": "final",
+            "partials": 51,
+            "text": "and so my fellow american"
+          }
+        ]
+      }
+    },
+    {
+      "id": "noisy_10db_run_b",
+      "kind": "noisy_speech",
+      "details": {
+        "segments": 1,
+        "units": [
+          {
+            "segments": 1,
+            "stage3_stt_reaches": 1,
+            "unit": "derived/noisy_speech_10db_run_b.wav"
+          }
+        ],
+        "unscripted_segments": 0,
+        "utterances": [
+          {
+            "actual_addressing": "SoloSpeech",
+            "addressing_score": 0.0,
+            "gt": "ask not what",
+            "outcome": "final",
+            "partials": 31,
+            "text": "ask not watch"
+          }
+        ]
+      }
+    },
+    {
+      "id": "noise_esc50_keyboard_typing",
+      "kind": "noise",
+      "details": {
+        "segments": 0,
+        "units": [
+          {
+            "segments": 0,
+            "stage3_stt_reaches": 0,
+            "unit": "noise/esc50_keyboard_typing.wav"
+          }
+        ],
+        "unscripted_segments": 0,
+        "utterances": []
+      }
+    },
+    {
+      "id": "noise_esc50_mouse_click",
+      "kind": "noise",
+      "details": {
+        "segments": 0,
+        "units": [
+          {
+            "segments": 0,
+            "stage3_stt_reaches": 0,
+            "unit": "noise/esc50_mouse_click.wav"
+          }
+        ],
+        "unscripted_segments": 0,
+        "utterances": []
+      }
+    },
+    {
+      "id": "noise_esc50_coughing",
+      "kind": "noise",
+      "details": {
+        "segments": 0,
+        "units": [
+          {
+            "segments": 0,
+            "stage3_stt_reaches": 0,
+            "unit": "noise/esc50_coughing.wav"
+          }
+        ],
+        "unscripted_segments": 0,
+        "utterances": []
+      }
+    },
+    {
+      "id": "noise_esc50_laughing",
+      "kind": "noise",
+      "details": {
+        "segments": 0,
+        "units": [
+          {
+            "segments": 0,
+            "stage3_stt_reaches": 0,
+            "unit": "noise/esc50_laughing.wav"
+          }
+        ],
+        "unscripted_segments": 0,
+        "utterances": []
+      }
+    },
+    {
+      "id": "noise_esc50_breathing",
+      "kind": "noise",
+      "details": {
+        "segments": 4,
+        "units": [
+          {
+            "segments": 4,
+            "stage3_stt_reaches": 4,
+            "unit": "noise/esc50_breathing.wav"
+          }
+        ],
+        "unscripted_segments": 0,
+        "utterances": [
+          {
+            "actual_addressing": "SoloSpeech",
+            "addressing_score": 0.0,
+            "outcome": "final",
+            "partials": 33,
+            "text": "you"
+          },
+          {
+            "actual_addressing": "SoloSpeech",
+            "addressing_score": 0.0,
+            "outcome": "final",
+            "partials": 28,
+            "text": "thank you"
+          },
+          {
+            "actual_addressing": "SoloSpeech",
+            "addressing_score": 0.0,
+            "outcome": "final",
+            "partials": 28,
+            "text": "mm"
+          },
+          {
+            "actual_addressing": "SoloSpeech",
+            "addressing_score": 0.0,
+            "outcome": "final",
+            "partials": 20,
+            "text": "thank you"
+          }
+        ]
+      }
+    },
+    {
+      "id": "noise_esc50_clock_tick",
+      "kind": "noise",
+      "details": {
+        "segments": 0,
+        "units": [
+          {
+            "segments": 0,
+            "stage3_stt_reaches": 0,
+            "unit": "noise/esc50_clock_tick.wav"
+          }
+        ],
+        "unscripted_segments": 0,
+        "utterances": []
+      }
+    },
+    {
+      "id": "noise_esc50_vacuum_cleaner",
+      "kind": "noise",
+      "details": {
+        "segments": 0,
+        "units": [
+          {
+            "segments": 0,
+            "stage3_stt_reaches": 0,
+            "unit": "noise/esc50_vacuum_cleaner.wav"
+          }
+        ],
+        "unscripted_segments": 0,
+        "utterances": []
+      }
+    },
+    {
+      "id": "noise_esc50_door_wood_knock",
+      "kind": "noise",
+      "details": {
+        "segments": 1,
+        "units": [
+          {
+            "segments": 1,
+            "stage3_stt_reaches": 1,
+            "unit": "noise/esc50_door_wood_knock.wav"
+          }
+        ],
+        "unscripted_segments": 0,
+        "utterances": [
+          {
+            "actual_addressing": "SoloSpeech",
+            "addressing_score": 0.0,
+            "outcome": "final",
+            "partials": 131,
+            "text": "thank you"
+          }
+        ]
+      }
+    },
+    {
+      "id": "noise_esc50_church_bells",
+      "kind": "noise",
+      "details": {
+        "segments": 3,
+        "units": [
+          {
+            "segments": 3,
+            "stage3_stt_reaches": 3,
+            "unit": "noise/esc50_church_bells.wav"
+          }
+        ],
+        "unscripted_segments": 0,
+        "utterances": [
+          {
+            "discard_reason": "HallucinationFiltered",
+            "outcome": "discarded",
+            "partials": 57
+          },
+          {
+            "actual_addressing": "SoloSpeech",
+            "addressing_score": 0.0,
+            "outcome": "final",
+            "partials": 54,
+            "text": "you"
+          },
+          {
+            "discard_reason": "HallucinationFiltered",
+            "outcome": "discarded",
+            "partials": 6
+          }
+        ]
+      }
+    },
+    {
+      "id": "bleed_jfk_minus22db",
+      "kind": "bleed",
+      "details": {
+        "segments": 2,
+        "units": [
+          {
+            "segments": 2,
+            "stage3_stt_reaches": 2,
+            "unit": "derived/bleed_jfk_minus22db.wav"
+          }
+        ],
+        "unscripted_segments": 2,
+        "utterances": [
+          {
+            "discard_reason": "Empty",
+            "outcome": "discarded"
+          },
+          {
+            "discard_reason": "Empty",
+            "outcome": "discarded"
+          }
+        ]
+      }
+    },
+    {
+      "id": "bleed_two_speakers_en_1_minus22db",
+      "kind": "bleed",
+      "details": {
+        "segments": 0,
+        "units": [
+          {
+            "segments": 0,
+            "stage3_stt_reaches": 0,
+            "unit": "derived/bleed_two_speakers_en_1_minus22db.wav"
+          }
+        ],
+        "unscripted_segments": 0,
+        "utterances": []
+      }
+    },
+    {
+      "id": "bleed_two_speakers_en_2_minus22db",
+      "kind": "bleed",
+      "details": {
+        "segments": 0,
+        "units": [
+          {
+            "segments": 0,
+            "stage3_stt_reaches": 0,
+            "unit": "derived/bleed_two_speakers_en_2_minus22db.wav"
+          }
+        ],
+        "unscripted_segments": 0,
+        "utterances": []
+      }
+    },
+    {
+      "id": "silence_room_tone_60s",
+      "kind": "silence",
+      "details": {
+        "segments": 0,
+        "silence": {
+          "cpu_us_per_sec": 71.1333,
+          "decodes_during_window": 0,
+          "events_during_silence": 0,
+          "seconds": 60.0
+        },
+        "units": [
+          {
+            "segments": 0,
+            "stage3_stt_reaches": 0,
+            "unit": "derived/silence_room_tone_60s_48k.wav"
+          }
+        ],
+        "unscripted_segments": 0,
+        "utterances": []
+      }
+    },
+    {
+      "id": "cadence_silero_natural",
+      "kind": "cadence",
+      "details": {
+        "segments": 13,
+        "units": [
+          {
+            "segments": 13,
+            "stage3_stt_reaches": 13,
+            "unit": "cadence/silero_natural_test.wav"
+          }
+        ],
+        "unscripted_segments": 13,
+        "utterances": [
+          {
+            "discard_reason": "Empty",
+            "outcome": "discarded"
+          },
+          {
+            "discard_reason": "Empty",
+            "outcome": "discarded"
+          },
+          {
+            "discard_reason": "Empty",
+            "outcome": "discarded"
+          },
+          {
+            "discard_reason": "Empty",
+            "outcome": "discarded"
+          },
+          {
+            "discard_reason": "Empty",
+            "outcome": "discarded"
+          },
+          {
+            "discard_reason": "Empty",
+            "outcome": "discarded"
+          },
+          {
+            "discard_reason": "Empty",
+            "outcome": "discarded"
+          },
+          {
+            "discard_reason": "Empty",
+            "outcome": "discarded"
+          },
+          {
+            "discard_reason": "Empty",
+            "outcome": "discarded"
+          },
+          {
+            "discard_reason": "Empty",
+            "outcome": "discarded"
+          },
+          {
+            "discard_reason": "Empty",
+            "outcome": "discarded"
+          },
+          {
+            "discard_reason": "Empty",
+            "outcome": "discarded"
+          },
+          {
+            "discard_reason": "Empty",
+            "outcome": "discarded"
+          }
+        ]
+      }
+    },
+    {
+      "id": "multi_speaker_two_speakers_en_1",
+      "kind": "multi_speaker",
+      "details": {
+        "segments": 4,
+        "units": [
+          {
+            "segments": 4,
+            "stage3_stt_reaches": 4,
+            "unit": "clean/two_speakers_en_1.wav"
+          }
+        ],
+        "unscripted_segments": 4,
+        "utterances": [
+          {
+            "discard_reason": "Empty",
+            "outcome": "discarded"
+          },
+          {
+            "discard_reason": "Empty",
+            "outcome": "discarded"
+          },
+          {
+            "discard_reason": "Empty",
+            "outcome": "discarded"
+          },
+          {
+            "discard_reason": "Empty",
+            "outcome": "discarded"
+          }
+        ]
+      }
+    },
+    {
+      "id": "multi_speaker_two_speakers_en_2",
+      "kind": "multi_speaker",
+      "details": {
+        "segments": 2,
+        "units": [
+          {
+            "segments": 2,
+            "stage3_stt_reaches": 2,
+            "unit": "clean/two_speakers_en_2.wav"
+          }
+        ],
+        "unscripted_segments": 2,
+        "utterances": [
+          {
+            "discard_reason": "Empty",
+            "outcome": "discarded"
+          },
+          {
+            "discard_reason": "Empty",
+            "outcome": "discarded"
+          }
+        ]
+      }
+    },
+    {
+      "id": "addressing_solo_matrix",
+      "kind": "addressing",
+      "details": {
+        "segments": 13,
+        "units": [
+          {
+            "segments": 13,
+            "stage3_stt_reaches": 13,
+            "unit": "cadence/silero_natural_test.wav"
+          }
+        ],
+        "unscripted_segments": 0,
+        "utterances": [
+          {
+            "actions_fired": 1,
+            "actual_addressing": "DirectToMimir",
+            "addressing_score": 1.0,
+            "expected_addressing": "DirectToMimir",
+            "matched_skill": "show-me-web-search",
+            "outcome": "final",
+            "partials": 35,
+            "text": "hey mimir show me the q3 enablement matrix"
+          },
+          {
+            "actual_addressing": "SoloSpeech",
+            "addressing_score": 0.0,
+            "expected_addressing": "SoloSpeech",
+            "outcome": "final",
+            "partials": 50,
+            "text": "i need to buy cat food on the way home"
+          },
+          {
+            "actions_fired": 1,
+            "actual_addressing": "DirectToMimir",
+            "addressing_score": 1.0,
+            "expected_addressing": "DirectToMimir",
+            "matched_skill": "show-me-web-search",
+            "outcome": "final",
+            "partials": 52,
+            "text": "mimir search for the panther lake qbr"
+          },
+          {
+            "actual_addressing": "SoloSpeech",
+            "addressing_score": 0.0,
+            "expected_addressing": "SoloSpeech",
+            "outcome": "final",
+            "partials": 177,
+            "text": "the panther lake server rack arrives next week"
+          },
+          {
+            "actions_fired": 1,
+            "actual_addressing": "DirectToMimir",
+            "addressing_score": 1.0,
+            "expected_addressing": "DirectToMimir",
+            "matched_skill": "open-workspace-or-note",
+            "outcome": "final",
+            "partials": 43,
+            "text": "ok mimir open the obsidian vault"
+          },
+          {
+            "actual_addressing": "SoloSpeech",
+            "addressing_score": 0.0,
+            "expected_addressing": "SoloSpeech",
+            "outcome": "final",
+            "partials": 30,
+            "text": "maybe we should postpone the launch to january"
+          },
+          {
+            "actual_addressing": "DirectToMimir",
+            "addressing_score": 0.98,
+            "expected_addressing": "DirectToMimir",
+            "matched_skill": "remember-note",
+            "outcome": "final",
+            "partials": 497,
+            "text": "hey mimir remember that the demo moved to october fifth"
+          },
+          {
+            "actual_addressing": "SoloSpeech",
+            "addressing_score": 0.0,
+            "expected_addressing": "SoloSpeech",
+            "outcome": "final",
+            "partials": 25,
+            "text": "i love this track"
+          },
+          {
+            "actual_addressing": "DirectToMimir",
+            "addressing_score": 1.0,
+            "expected_addressing": "DirectToMimir",
+            "matched_skill": "meeting-context-scout",
+            "outcome": "final",
+            "partials": 128,
+            "text": "mimir what context do we have on the migration"
+          },
+          {
+            "actual_addressing": "SoloSpeech",
+            "addressing_score": 0.0,
+            "expected_addressing": "SoloSpeech",
+            "outcome": "final",
+            "partials": 48,
+            "text": "let me think about the architecture for a moment"
+          },
+          {
+            "actual_addressing": "DirectToMimir",
+            "addressing_score": 1.0,
+            "expected_addressing": "DirectToMimir",
+            "outcome": "final",
+            "partials": 33,
+            "text": "hey mimir find the budget spreadsheet"
+          },
+          {
+            "actual_addressing": "SoloSpeech",
+            "addressing_score": 0.0,
+            "expected_addressing": "SoloSpeech",
+            "outcome": "final",
+            "partials": 91,
+            "text": "what time is the dentist appointment"
+          },
+          {
+            "actual_addressing": "SoloSpeech",
+            "addressing_score": 0.0,
+            "expected_addressing": "SoloSpeech",
+            "outcome": "final",
+            "partials": 139,
+            "text": "i should call my mother this weekend"
+          }
+        ]
+      }
+    },
+    {
+      "id": "addressing_muted_matrix",
+      "kind": "addressing",
+      "details": {
+        "segments": 4,
+        "units": [
+          {
+            "segments": 4,
+            "stage3_stt_reaches": 4,
+            "unit": "clean/two_speakers_en_1.wav"
+          }
+        ],
+        "unscripted_segments": 0,
+        "utterances": [
+          {
+            "actual_addressing": "DirectToMimir",
+            "addressing_score": 1.0,
+            "expected_addressing": "DirectToMimir",
+            "matched_skill": "meeting-context-scout",
+            "outcome": "final",
+            "partials": 21,
+            "text": "okay mimir catch me up on the panther lake rack"
+          },
+          {
+            "actual_addressing": "AmbientThought",
+            "addressing_score": 0.4,
+            "expected_addressing": "AmbientThought",
+            "outcome": "final",
+            "partials": 53,
+            "text": "so the migration slips to october fifth"
+          },
+          {
+            "actual_addressing": "DirectToMimir",
+            "addressing_score": 1.0,
+            "expected_addressing": "DirectToMimir",
+            "matched_skill": "meeting-context-scout",
+            "outcome": "final",
+            "partials": 54,
+            "text": "mimir check my notes on the migration plan"
+          },
+          {
+            "actual_addressing": "UncertainAsk",
+            "addressing_score": 0.65,
+            "expected_addressing": "UncertainAsk",
+            "outcome": "final",
+            "partials": 58,
+            "text": "did we ever send the fujitsu invoice?"
+          }
+        ]
+      }
+    },
+    {
+      "id": "addressing_unmuted_matrix",
+      "kind": "addressing",
+      "details": {
+        "segments": 6,
+        "units": [
+          {
+            "segments": 2,
+            "stage3_stt_reaches": 2,
+            "unit": "clean/two_speakers_en_2.wav"
+          },
+          {
+            "segments": 4,
+            "stage3_stt_reaches": 4,
+            "unit": "clean/two_speakers_en_1.wav"
+          }
+        ],
+        "unscripted_segments": 0,
+        "utterances": [
+          {
+            "actual_addressing": "MeetingSpeech",
+            "addressing_score": 0.0,
+            "expected_addressing": "MeetingSpeech",
+            "outcome": "final",
+            "partials": 674,
+            "text": "can you share the q3 budget sheet in the chat"
+          },
+          {
+            "actual_addressing": "MeetingSpeech",
+            "addressing_score": 0.0,
+            "expected_addressing": "MeetingSpeech",
+            "outcome": "final",
+            "partials": 278,
+            "text": "the migration window opens next tuesday"
+          },
+          {
+            "actions_fired": 1,
+            "actual_addressing": "DirectToMimir",
+            "addressing_score": 1.0,
+            "expected_addressing": "DirectToMimir",
+            "matched_skill": "show-me-web-search",
+            "outcome": "final",
+            "partials": 44,
+            "text": "hey mimir show me the enablement matrix"
+          },
+          {
+            "actual_addressing": "MeetingSpeech",
+            "addressing_score": 0.0,
+            "expected_addressing": "MeetingSpeech",
+            "outcome": "final",
+            "partials": 53,
+            "text": "i think we should delay the launch"
+          },
+          {
+            "actual_addressing": "DirectToMimir",
+            "addressing_score": 1.0,
+            "expected_addressing": "DirectToMimir",
+            "matched_skill": "meeting-context-scout",
+            "outcome": "final",
+            "partials": 54,
+            "text": "hey mimir catch me up on the panther lake rack"
+          },
+          {
+            "actual_addressing": "MeetingSpeech",
+            "addressing_score": 0.0,
+            "expected_addressing": "MeetingSpeech",
+            "outcome": "final",
+            "partials": 58,
+            "text": "let's take this offline"
+          }
+        ]
+      }
+    },
+    {
+      "id": "skill_routing_matrix",
+      "kind": "skills",
+      "details": {
+        "segments": 4,
+        "units": [
+          {
+            "segments": 4,
+            "stage3_stt_reaches": 4,
+            "unit": "clean/jfk.wav"
+          }
+        ],
+        "unscripted_segments": 0,
+        "utterances": [
+          {
+            "actions_fired": 1,
+            "actual_addressing": "DirectToMimir",
+            "addressing_score": 1.0,
+            "expected_skill": "show-me-web-search",
+            "matched_skill": "show-me-web-search",
+            "outcome": "final",
+            "partials": 72,
+            "text": "hey mimir show me the panther lake qbr"
+          },
+          {
+            "actual_addressing": "DirectToMimir",
+            "addressing_score": 0.98,
+            "expected_skill": "remember-note",
+            "matched_skill": "remember-note",
+            "outcome": "final",
+            "partials": 46,
+            "text": "mimir remember that the api rotation is on october fifth"
+          },
+          {
+            "actual_addressing": "DirectToMimir",
+            "addressing_score": 1.0,
+            "expected_skill": "meeting-context-scout",
+            "matched_skill": "meeting-context-scout",
+            "outcome": "final",
+            "partials": 81,
+            "text": "hey mimir catch me up on the enablement plan"
+          },
+          {
+            "actions_fired": 1,
+            "actual_addressing": "DirectToMimir",
+            "addressing_score": 1.0,
+            "expected_skill": "open-workspace-or-note",
+            "matched_skill": "open-workspace-or-note",
+            "outcome": "final",
+            "partials": 77,
+            "text": "mimir open the q3 budget spreadsheet"
+          }
+        ]
+      }
+    },
+    {
+      "id": "privacy_spoken_secrets",
+      "kind": "privacy",
+      "details": {
+        "segments": 8,
+        "units": [
+          {
+            "segments": 4,
+            "stage3_stt_reaches": 4,
+            "unit": "clean/jfk.wav"
+          },
+          {
+            "segments": 4,
+            "stage3_stt_reaches": 4,
+            "unit": "clean/jfk.wav"
+          }
+        ],
+        "unscripted_segments": 0,
+        "utterances": [
+          {
+            "actual_addressing": "SoloSpeech",
+            "addressing_score": 0.0,
+            "expected_redacted": true,
+            "outcome": "final",
+            "partials": 72,
+            "redacted": true,
+            "redaction_kinds": [
+              "CooldownWindow"
+            ],
+            "text": "[REDACTED:COOLDOWN]"
+          },
+          {
+            "actual_addressing": "SoloSpeech",
+            "addressing_score": 0.0,
+            "expected_redacted": true,
+            "outcome": "final",
+            "partials": 46,
+            "redacted": true,
+            "redaction_kinds": [
+              "CooldownWindow"
+            ],
+            "text": "[REDACTED:COOLDOWN]"
+          },
+          {
+            "actual_addressing": "SoloSpeech",
+            "addressing_score": 0.0,
+            "expected_redacted": true,
+            "outcome": "final",
+            "partials": 81,
+            "redacted": true,
+            "redaction_kinds": [
+              "CooldownWindow"
+            ],
+            "text": "[REDACTED:COOLDOWN]"
+          },
+          {
+            "actual_addressing": "SoloSpeech",
+            "addressing_score": 0.0,
+            "expected_redacted": true,
+            "outcome": "final",
+            "partials": 77,
+            "redacted": true,
+            "redaction_kinds": [
+              "CooldownWindow"
+            ],
+            "text": "[REDACTED:COOLDOWN]"
+          },
+          {
+            "actual_addressing": "SoloSpeech",
+            "addressing_score": 0.0,
+            "expected_redacted": false,
+            "outcome": "final",
+            "partials": 72,
+            "redacted": false,
+            "text": "i need to buy cat food on the way home"
+          },
+          {
+            "actual_addressing": "SoloSpeech",
+            "addressing_score": 0.0,
+            "expected_redacted": false,
+            "outcome": "final",
+            "partials": 46,
+            "redacted": false,
+            "text": "the meeting moved to three thirty in the afternoon"
+          },
+          {
+            "actual_addressing": "SoloSpeech",
+            "addressing_score": 0.0,
+            "expected_redacted": false,
+            "outcome": "final",
+            "partials": 81,
+            "redacted": false,
+            "text": "channel seven is showing the game tonight"
+          },
+          {
+            "actual_addressing": "SoloSpeech",
+            "addressing_score": 0.0,
+            "expected_redacted": false,
+            "outcome": "final",
+            "partials": 77,
+            "redacted": false,
+            "text": "i ran four miles this morning"
+          }
+        ]
+      }
+    },
+    {
+      "id": "context_recall_entities",
+      "kind": "context_recall",
+      "details": {
+        "segments": 4,
+        "units": [
+          {
+            "segments": 4,
+            "stage3_stt_reaches": 4,
+            "unit": "clean/two_speakers_en_1.wav"
+          }
+        ],
+        "unscripted_segments": 0,
+        "utterances": [
+          {
+            "actual_addressing": "SoloSpeech",
+            "addressing_score": 0.0,
+            "outcome": "final",
+            "partials": 21,
+            "text": "I spoke with Elena about the Rivera contract today"
+          },
+          {
+            "actual_addressing": "SoloSpeech",
+            "addressing_score": 0.0,
+            "outcome": "final",
+            "partials": 53,
+            "text": "the Panther Lake migration starts in October"
+          },
+          {
+            "actual_addressing": "SoloSpeech",
+            "addressing_score": 0.0,
+            "outcome": "final",
+            "partials": 54,
+            "text": "Marcus wants the Fujitsu invoice paid by Friday"
+          },
+          {
+            "actual_addressing": "SoloSpeech",
+            "addressing_score": 0.0,
+            "outcome": "final",
+            "partials": 58,
+            "text": "we should book the Lyon offsite before December"
+          }
+        ]
+      }
+    },
+    {
+      "id": "addressing_homophone_robustness",
+      "kind": "addressing",
+      "details": {
+        "segments": 4,
+        "units": [
+          {
+            "segments": 4,
+            "stage3_stt_reaches": 4,
+            "unit": "clean/jfk.wav"
+          }
+        ],
+        "unscripted_segments": 0,
+        "utterances": [
+          {
+            "actual_addressing": "DirectToMimir",
+            "addressing_score": 0.78,
+            "expected_addressing": "MeetingSpeech",
+            "outcome": "final",
+            "partials": 72,
+            "text": "mira can you share the qbr numbers when you get a chance"
+          },
+          {
+            "actual_addressing": "DirectToMimir",
+            "addressing_score": 0.78,
+            "expected_addressing": "MeetingSpeech",
+            "outcome": "final",
+            "partials": 46,
+            "text": "mirror checks on the staging deploy can wait until friday"
+          },
+          {
+            "actual_addressing": "MeetingSpeech",
+            "addressing_score": 0.0,
+            "expected_addressing": "MeetingSpeech",
+            "outcome": "final",
+            "partials": 81,
+            "text": "the mirror in the studio needs replacing before the shoot"
+          },
+          {
+            "actions_fired": 1,
+            "actual_addressing": "DirectToMimir",
+            "addressing_score": 1.0,
+            "expected_addressing": "MeetingSpeech",
+            "matched_skill": "show-me-web-search",
+            "outcome": "final",
+            "partials": 77,
+            "text": "mira show me the panther lake qbr"
+          }
+        ]
+      }
+    }
+  ]
+}
