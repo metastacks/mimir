@@ -99,8 +99,9 @@ pub fn uninstall_macos_launch_agent_in_home(home_dir: &Path) -> Result<bool> {
 }
 
 /// Escapes the five XML special characters for safe embedding inside plist
-/// `<string>` values.
-fn xml_escape(s: &str) -> String {
+/// `<string>` values (shared by the client login item and the `v1.1` split
+/// `mimird` daemon LaunchAgent renderers).
+pub(crate) fn xml_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 8);
     for ch in s.chars() {
         match ch {

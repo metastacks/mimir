@@ -1,20 +1,33 @@
 //! `mimir-platform`: Thin OS adapters for macOS (`LSUIElement` Accessory activation
 //! policy, browser/file opener, zero-polling `127.0.0.1` Google Meet Companion
-//! Extension receiver, system sleep/wake + input-device hot-plug monitoring, and
-//! LaunchAgent login-item management), with portable implementations and stubs for
-//! Linux & Android (`SPEC-00`, `SPEC-03`, `SPEC-07`).
+//! Extension receiver, system sleep/wake + input-device hot-plug monitoring,
+//! LaunchAgent login-item management, the `v1.1` interrupt-driven zero-polling
+//! [`PlatformEventStream`], and the split `mimird` daemon lifecycle helpers),
+//! with portable implementations and stubs for Linux & Android (`SPEC-00`,
+//! `SPEC-03`, `SPEC-07`, `REQ-PLT-01`–`REQ-PLT-02`).
 
+mod daemon;
 mod login_item;
+mod platform_events;
 mod system_monitor;
 
+pub use daemon::{
+    apply_daemon_efficiency_core_qos, hud_client_argv, spawn_detached_hud_client,
+    DaemonLaunchAgentOptions, DetachedHudClient, LaunchAgentManager, DAEMON_LAUNCH_AGENT_LABEL,
+    DAEMON_LAUNCH_AGENT_PLIST_FILENAME, HUD_CLIENT_OPEN_FLAG,
+};
 pub use login_item::{
     install_macos_launch_agent, install_macos_launch_agent_in_home, launch_agent_plist_path,
     render_macos_launch_agent_plist, uninstall_macos_launch_agent,
     uninstall_macos_launch_agent_in_home, LAUNCH_AGENT_LABEL, LAUNCH_AGENT_PLIST_FILENAME,
 };
+pub use platform_events::{
+    PlatformEventHandle, PlatformEventStream, PLATFORM_EVENT_CHANNEL_CAPACITY,
+    PLATFORM_EVENT_POLLING_INTERVAL,
+};
 pub use system_monitor::{
-    DeviceTopologyChange, PowerLifecycleEvent, SystemMonitorEvent, SystemPowerAndDeviceMonitor,
-    SLEEP_WAKE_GAP_THRESHOLD_MS,
+    diff_input_device_uids, DeviceTopologyChange, PowerLifecycleEvent, SystemMonitorEvent,
+    SystemPowerAndDeviceMonitor, SLEEP_WAKE_GAP_THRESHOLD_MS,
 };
 
 use anyhow::{Context, Result};
