@@ -12,6 +12,7 @@ members = [
     "crates/mimir-actions",
     "crates/mimir-platform",
     "crates/mimir-ipc",
+    "crates/mimir-daemon",
     "crates/mimir-ui",
     "crates/mimir-app",
     "crates/mimir-harness",
@@ -70,4 +71,5 @@ mimir-skills = { path = "crates/mimir-skills" }
 mimir-connectors = { path = "crates/mimir-connectors" }
 mimir-actions = { path = "crates/mimir-actions" }
 mimir-platform = { path = "crates/mimir-platform" }
+mimir-ipc = { path = "crates/mimir-ipc" }
 mimir-ui = { path = "crates/mimir-ui" }

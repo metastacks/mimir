@@ -3107,18 +3107,15 @@ name = "mimir-app"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "mimir-actions",
  "mimir-audio",
- "mimir-brain",
  "mimir-connectors",
- "mimir-context",
  "mimir-core",
  "mimir-guard",
+ "mimir-ipc",
  "mimir-platform",
  "mimir-skills",
  "mimir-stt",
  "mimir-ui",
- "ringbuf",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -3215,6 +3212,28 @@ dependencies = [
  "tokio",
  "toml",
  "uuid",
+]
+
+[[package]]
+name = "mimir-daemon"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "mimir-actions",
+ "mimir-audio",
+ "mimir-brain",
+ "mimir-connectors",
+ "mimir-context",
+ "mimir-core",
+ "mimir-guard",
+ "mimir-ipc",
+ "mimir-platform",
+ "mimir-skills",
+ "mimir-stt",
+ "ringbuf",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

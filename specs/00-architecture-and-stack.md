@@ -6,6 +6,8 @@ phase: mvp
 depends_on: []
 crates:
   - mimir-core
+  - mimir-ipc
+  - mimir-daemon
   - mimir-app
 ---
 
@@ -92,8 +94,9 @@ mimir/
     ├── mimir-actions/            # Permissioned action runner: open browser/search, open file, prompt box
     ├── mimir-platform/           # OS adapters: macos (NSPanel, zero-poll CoreAudio/IOKit listeners, LaunchAgent)
     ├── mimir-ipc/                # (v1.1) Portable 0600 Unix-socket daemon host & EventBus client bridge
+    ├── mimir-daemon/             # (v1.1) Headless zero-UI mimird daemon: Stage-0..3 cascade, platform events, IPC host
     ├── mimir-ui/                 # HudStateModel (portable) + desktop-shell feature (Dioxus Timeline Rail HUD + tray)
-    ├── mimir-app/                # Thin binaries wiring workspace crates (mimir client/tray + v1.1 headless mimird)
+    ├── mimir-app/                # Thin client binary wiring workspace crates (mimir tray/HUD client attaching via IPC)
     ├── mimir-harness/            # 5-gate spec traceability, DAG, scenario replay, security & perf verifier
     └── mimir-eval/               # (v1.1) Public speech/ESC-50 4-pillar baseline & regression benchmark CLI
 ```

@@ -72,7 +72,7 @@ specs:
     status: "verified"
     phase: "mvp"
     depends_on: []
-    crates: ["mimir-core", "mimir-ipc", "mimir-app"]
+    crates: ["mimir-core", "mimir-ipc", "mimir-daemon", "mimir-app"]
     requirements: ["REQ-ARCH-01", "REQ-ARCH-02", "REQ-ARCH-03", "REQ-ARCH-04", "REQ-ARCH-05", "REQ-IPC-01", "REQ-IPC-02"]
     acceptance_criteria: ["AC-056", "AC-057"]
 
@@ -152,7 +152,7 @@ specs:
     status: "verified"
     phase: "mvp"
     depends_on: ["SPEC-00", "SPEC-04", "SPEC-06", "SPEC-10"]
-    crates: ["mimir-ui", "mimir-platform", "mimir-app"]
+    crates: ["mimir-ui", "mimir-platform", "mimir-daemon", "mimir-app"]
     requirements: ["REQ-UI-01", "REQ-UI-02", "REQ-UI-03", "REQ-UI-04", "REQ-UI-05", "REQ-UI-06", "REQ-UI-07", "REQ-UI-08", "REQ-UI-09", "REQ-UI-10", "REQ-UI-11", "REQ-UI-12", "REQ-PLT-01", "REQ-PLT-02"]
     acceptance_criteria: ["AC-023", "AC-024", "AC-025", "AC-026", "AC-038", "AC-040", "AC-041", "AC-042", "AC-043", "AC-058", "AC-059"]
 

@@ -3,6 +3,7 @@ name = "mimir-app"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+description = "mimir: ephemeral tray/HUD/CLI client attaching to the headless mimird daemon over 0600 Unix-socket IPC (SPEC-00, ADR-009)."
 
 [[bin]]
 name = "mimir"
@@ -12,17 +13,14 @@ path = "src/main.rs"
 mimir-core.workspace = true
 mimir-guard.workspace = true
 mimir-audio.workspace = true
-mimir-context.workspace = true
-mimir-brain.workspace = true
-mimir-skills.workspace = true
 mimir-connectors.workspace = true
-mimir-actions.workspace = true
+mimir-skills.workspace = true
 mimir-platform.workspace = true
+mimir-ipc.workspace = true
 anyhow.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
-ringbuf.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 mimir-stt = { path = "../mimir-stt", features = ["whisper-metal"] }
