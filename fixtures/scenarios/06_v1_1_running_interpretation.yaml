@@ -1,0 +1,18 @@
+id: "R6-V1-1-RUNNING-INTERPRETATION"
+description: "v1.1 running-interpretation end-to-end replay (AC-040/AC-041/AC-044 timeline block with progressive Tinted Inset summary settling Forming->Refining->Settled, AC-052 Stage-0 pre-resampler floor + 3s pre-roll onset recall via the production StreamingResampler at 48 kHz, AC-053 Stage-1 earshot withhold/wakeup/re-arm zero-poll cadence, AC-054 adversarial broadband noise never reaching a Final transcript, AC-055 guarded transcript flowing through the deterministic STT path)"
+context_mode: "SoloAmbient"
+spoken_transcript: "so the rollback window for the staging deploy needs to extend to forty five minutes, not thirty"
+source_sample_rate: 48000
+leading_silence_ms: 1500
+trailing_silence_ms: 3000
+push_noise_probe: true
+settle_quiet_after_ms: 8000
+expect_stage0_gated_chunks_min: 30
+expect_stage0_ring_flushes_min: 1
+expect_stage1_wakeups_min: 1
+expect_stage1_withheld_frames_min: 1
+expect_stage1_sleep_transitions_min: 1
+expect_timeline_blocks: 1
+expect_block_state: "Settled"
+expect_block_summary_nonempty: true
+expect_hud_follows_live_edge: true

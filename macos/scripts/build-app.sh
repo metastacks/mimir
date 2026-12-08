@@ -13,6 +13,7 @@ ROOT_DIR="$(cd "$MACOS_DIR/.." && pwd)"
 
 APP_NAME="Mimir"
 BINARY_NAME="mimir"
+DAEMON_BINARY_NAME="mimird"
 BUILD_DIR="$MACOS_DIR/build"
 APP_DIR="$BUILD_DIR/$APP_NAME.app"
 CONTENTS_DIR="$APP_DIR/Contents"
@@ -21,6 +22,7 @@ RESOURCES_DIR="$CONTENTS_DIR/Resources"
 
 BUILD_MODE="${BUILD_MODE:-release}"
 BINARY_PATH="$ROOT_DIR/target/$BUILD_MODE/$BINARY_NAME"
+DAEMON_BINARY_PATH="$ROOT_DIR/target/$BUILD_MODE/$DAEMON_BINARY_NAME"
 ICNS_FILE="$MACOS_DIR/icons/AppIcon.icns"
 PLIST_TEMPLATE="$MACOS_DIR/Info.plist.template"
 ENTITLEMENTS="$MACOS_DIR/entitlements.plist"
@@ -28,16 +30,20 @@ ENTITLEMENTS="$MACOS_DIR/entitlements.plist"
 VERSION=$(grep '^version' "$ROOT_DIR/Cargo.toml" | head -1 | sed 's/.*"\(.*\)".*/\1/')
 echo "Building $APP_NAME v$VERSION ($BUILD_MODE)..."
 
-# Step 1: Build Apple Silicon native binary
-echo "Step 1: Building $BUILD_MODE binary..."
+# Step 1: Build Apple Silicon native binaries (client + headless v1.1 daemon)
+echo "Step 1: Building $BUILD_MODE binaries (mimir client + mimird daemon)..."
 if [ "$BUILD_MODE" = "release" ]; then
-    (cd "$ROOT_DIR" && cargo build --release -p mimir-app)
+    (cd "$ROOT_DIR" && cargo build --release -p mimir-app -p mimir-daemon)
 else
-    (cd "$ROOT_DIR" && cargo build -p mimir-app)
+    (cd "$ROOT_DIR" && cargo build -p mimir-app -p mimir-daemon)
 fi
 
 if [ ! -f "$BINARY_PATH" ]; then
     echo "Error: Binary not found at $BINARY_PATH"
+    exit 1
+fi
+if [ ! -f "$DAEMON_BINARY_PATH" ]; then
+    echo "Error: Daemon binary not found at $DAEMON_BINARY_PATH"
     exit 1
 fi
 
@@ -46,10 +52,12 @@ echo "Step 2: Creating .app bundle structure..."
 rm -rf "$APP_DIR"
 mkdir -p "$MACOS_BIN_DIR" "$RESOURCES_DIR"
 
-# Step 3: Copy binary
-echo "Step 3: Copying binary..."
+# Step 3: Copy binaries (ephemeral mimir client + always-on headless mimird daemon)
+echo "Step 3: Copying binaries..."
 cp "$BINARY_PATH" "$MACOS_BIN_DIR/$BINARY_NAME"
 chmod +x "$MACOS_BIN_DIR/$BINARY_NAME"
+cp "$DAEMON_BINARY_PATH" "$MACOS_BIN_DIR/$DAEMON_BINARY_NAME"
+chmod +x "$MACOS_BIN_DIR/$DAEMON_BINARY_NAME"
 
 # Step 4: Copy bundled skills/ and plugins/ into Contents/Resources/
 echo "Step 4: Copying bundled skills and plugin descriptors..."
@@ -107,4 +115,6 @@ codesign --verify --deep --strict --verbose=2 "$APP_DIR"
 
 echo ""
 echo "Signed bundle ready: $APP_DIR"
+echo "  Contents/MacOS/mimir  - ephemeral tray/HUD client (auto-starts mimird on launch)"
+echo "  Contents/MacOS/mimird - always-on headless daemon (install: mimird --install-daemon)"
 echo "Install to /Applications: make -C macos install"

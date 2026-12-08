@@ -8,7 +8,7 @@
 use anyhow::{bail, Result};
 use async_trait::async_trait;
 use mimir_core::{
-    DiscardReason, EventBus, GuardEvent, GuardedText, MimirEvent, MimirStore, RawSttOutput,
+    DiscardReason, EventBus, GuardEvent, MimirEvent, MimirStore, RawSttOutput,
     SituationalContext, SttEngine, TranscriptEvent, TtsEngine, UtteranceId, WordTiming,
     is_tts_allowed,
 };
@@ -18,12 +18,19 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
+pub mod local_agreement;
 pub mod registry;
+pub mod spoken_language_gate;
+
+pub use local_agreement::LocalAgreement2;
 pub use registry::{
     ModelArtifactKind, ModelArtifactSpec, ModelFetcher, ReqwestModelFetcher, SttModelRegistry,
     PARAKEET_TDT_V3_INT8_APPROX_BYTES, PARAKEET_TDT_V3_INT8_DIR, PARAKEET_TDT_V3_INT8_REQUIRED_FILES,
     PARAKEET_TDT_V3_INT8_URL, WHISPER_GGML_BASE_EN_BYTES, WHISPER_GGML_BASE_EN_FILENAME,
     WHISPER_GGML_BASE_EN_SHA256, WHISPER_GGML_BASE_EN_URL,
+};
+pub use spoken_language_gate::{
+    GateFeatures, SpokenLanguageDecision, SpokenLanguageGate, default_spoken_language_gate,
 };
 
 /// Known Whisper / ASR silence hallucinations filtered before reaching Brain or UI (`AC-006`).
@@ -61,12 +68,19 @@ pub fn is_hallucination(raw: &str, duration_ms: u32) -> bool {
 
 /// Orchestrates streaming partials + final utterances, enforcing hallucination rejection
 /// and mandatory `SpeechGuard` (`GuardedText`) sanitization at the egress boundary.
+///
+/// v1.1 (`REQ-STT-05`): a pluggable [`SpokenLanguageGate`] (Stage-2) screens
+/// completed segments for spoken language *before* Stage-3 full transcription,
+/// and streaming partials are stabilized through [`LocalAgreement2`]
+/// (`confirmed_prefix` / `volatile_tail` / `revision`).
 pub struct SttCoordinator {
     engine: RwLock<Arc<dyn SttEngine>>,
     guard: Arc<SpeechGuard>,
     store: MimirStore,
     bus: EventBus,
     hint_vocab: Vec<String>,
+    language_gate: RwLock<Arc<dyn SpokenLanguageGate>>,
+    la2: LocalAgreement2,
 }
 
 impl SttCoordinator {
@@ -83,7 +97,16 @@ impl SttCoordinator {
             store,
             bus,
             hint_vocab,
+            language_gate: RwLock::new(default_spoken_language_gate()),
+            la2: LocalAgreement2::new(),
         }
+    }
+
+    /// Hot-swaps the Stage-2 spoken-language gate (`REQ-STT-05` pluggable
+    /// seam; defaults to the portable harmonicity/syllable analyzer, or the
+    /// ANE adapter seam on macOS).
+    pub fn set_language_gate(&self, gate: Arc<dyn SpokenLanguageGate>) {
+        *self.language_gate.write().expect("stt lock poisoned") = gate;
     }
 
     /// Hot-swap STT engine (`parakeet-coreml`, `whisper-metal`, `replay`) at runtime (`AC-007`).
@@ -127,14 +150,19 @@ impl SttCoordinator {
             }));
         }
 
+        // LocalAgreement-2 (`REQ-STT-05`, AC-055): the FULL hypothesis has
+        // already been piped through `SpeechGuard` above; only now is it
+        // split into the agreed prefix and the volatile tail, so a secret
+        // straddling the boundary is redacted in both halves (`SPEC-11`).
+        let (confirmed_prefix, volatile_tail, revision) =
+            self.la2.stabilize(&self.guard, utterance_id, &verdict.text);
+
         let evt = TranscriptEvent::Partial {
             utterance_id: utterance_id.clone(),
             text: verdict.text,
-            // v1.0 emits unstabilized partials: the full hypothesis lives in `text`
-            // and the `LocalAgreement-2` fields stay empty (`REQ-STT-05`, `SPEC-02`).
-            confirmed_prefix: GuardedText::default(),
-            volatile_tail: GuardedText::default(),
-            revision: 0,
+            confirmed_prefix,
+            volatile_tail,
+            revision,
             emitted_at_ms: now_ms,
         };
         self.bus.publish(MimirEvent::Transcript(evt.clone()));
@@ -149,11 +177,31 @@ impl SttCoordinator {
         ended_at_ms: i64,
         mut audio_path: Option<PathBuf>,
     ) -> Result<TranscriptEvent> {
+        // The utterance is concluding: drop its LocalAgreement-2 track so the
+        // map stays bounded and a reused id cannot inherit stale agreements.
+        self.la2.reset(utterance_id);
+
         let duration_ms = ((full_pcm_16k.len() as u64 * 1_000) / 16_000) as u32;
         if duration_ms < 300 {
             let evt = TranscriptEvent::Discarded {
                 utterance_id: utterance_id.clone(),
                 reason: DiscardReason::TooShort,
+            };
+            self.bus.publish(MimirEvent::Transcript(evt.clone()));
+            return Ok(evt);
+        }
+
+        // Stage-2 spoken-language gate (`REQ-STT-05`, AC-054): reject
+        // non-speech segments — coughs, laughter, desk bumps, steady music,
+        // tonal bells — BEFORE Stage-3 full transcription, so adversarial
+        // noise can never hallucinate a `Final`. Rejections share
+        // `DiscardReason::HallucinationFiltered` (the v1.1 gate subsumes the
+        // noise-hallucination role of the v1.0 filter).
+        let gate = self.language_gate.read().expect("stt lock poisoned").clone();
+        if gate.classify(full_pcm_16k) == SpokenLanguageDecision::NonSpeech {
+            let evt = TranscriptEvent::Discarded {
+                utterance_id: utterance_id.clone(),
+                reason: DiscardReason::HallucinationFiltered,
             };
             self.bus.publish(MimirEvent::Transcript(evt.clone()));
             return Ok(evt);
@@ -700,5 +748,277 @@ mod tests {
         eng_b.set_default_phrase("Mimir, show me Dioxus docs");
         coord.swap_engine(eng_b);
         assert_eq!(coord.active_engine_id(), "whisper-metal");
+    }
+
+    /// Deterministic xorshift64* pseudo-noise (shared with the gate tests).
+    struct TestNoise {
+        state: u64,
+    }
+
+    impl TestNoise {
+        fn next_f32(&mut self) -> f32 {
+            let mut x = self.state;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            self.state = x;
+            let v = x.wrapping_mul(0x2545_F491_4F6C_DD1D);
+            ((v >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+        }
+    }
+
+    #[tokio::test]
+    async fn stage2_gate_rejects_noise_segments_before_stage3_ac054() {
+        let store = MimirStore::open_in_memory().unwrap();
+        let bus = EventBus::default();
+        let guard = Arc::new(SpeechGuard::default());
+        let eng = Arc::new(DeterministicLocalSttEngine::new("parakeet-coreml"));
+        let coord = SttCoordinator::new(
+            eng.clone(),
+            guard,
+            store,
+            bus.clone(),
+            vec!["Mimir".to_string()],
+        );
+
+        // 1.5 s of broadband noise: VAD-segmentable energy, no language
+        // structure. The engine is scripted with a phrase that the v1.0
+        // hallucination filter would LET THROUGH ("thank you"), proving the
+        // Stage-2 gate sits in front of Stage-3 (never transcribed at all).
+        let mut rng = TestNoise { state: 0x5EED_C0DE };
+        let noise_pcm: Vec<f32> = (0..24_000).map(|_| 0.2 * rng.next_f32()).collect();
+        let utt = UtteranceId::new();
+        eng.set_utterance_script(&utt, "thank you");
+        let evt = coord
+            .on_speech_ended(&utt, &noise_pcm, 0, 1_500, None)
+            .await
+            .unwrap();
+        assert!(matches!(
+            evt,
+            TranscriptEvent::Discarded {
+                reason: DiscardReason::HallucinationFiltered,
+                ..
+            }
+        ));
+
+        // The same scripted phrase through *voiced* PCM still finalizes: the
+        // gate must not break the speech path.
+        let utt2 = UtteranceId::new();
+        eng.set_utterance_script(&utt2, "thank you");
+        let voiced_pcm = vec![0.12f32; 16_000];
+        let evt2 = coord
+            .on_speech_ended(&utt2, &voiced_pcm, 2_000, 3_000, None)
+            .await
+            .unwrap();
+        assert!(matches!(evt2, TranscriptEvent::Final { .. }));
+    }
+
+    #[tokio::test]
+    async fn local_agreement_two_stabilizes_partials_ac055() {
+        let store = MimirStore::open_in_memory().unwrap();
+        let bus = EventBus::default();
+        let guard = Arc::new(SpeechGuard::default());
+        let eng = Arc::new(DeterministicLocalSttEngine::new("parakeet-coreml"));
+        let coord = SttCoordinator::new(
+            eng.clone(),
+            guard,
+            store,
+            bus,
+            vec!["Mimir".to_string()],
+        );
+
+        let utt = UtteranceId::new();
+        let voiced = vec![0.12f32; 16_000];
+
+        // Emission 1: full hypothesis is volatile; nothing confirmed yet.
+        eng.set_utterance_script(&utt, "ask not");
+        let p1 = coord
+            .on_audio_frame(&utt, &voiced[..512], 1_000)
+            .await
+            .unwrap()
+            .expect("partial");
+        match p1 {
+            TranscriptEvent::Partial {
+                text,
+                confirmed_prefix,
+                volatile_tail,
+                revision,
+                ..
+            } => {
+                assert_eq!(text.as_str(), "ask not");
+                assert_eq!(confirmed_prefix.as_str(), "");
+                assert_eq!(volatile_tail.as_str(), "ask not");
+                assert_eq!(revision, 1);
+            }
+            other => panic!("expected Partial, got {other:?}"),
+        }
+
+        // Emission 2: "ask not" -> "ask not watch": the agreed prefix is
+        // confirmed, the flickering tail stays volatile (`AC-055`).
+        eng.set_utterance_script(&utt, "ask not watch");
+        let p2 = coord
+            .on_audio_frame(&utt, &voiced[..512], 1_032)
+            .await
+            .unwrap()
+            .expect("partial");
+        match p2 {
+            TranscriptEvent::Partial {
+                text,
+                confirmed_prefix,
+                volatile_tail,
+                revision,
+                ..
+            } => {
+                assert_eq!(text.as_str(), "ask not watch");
+                assert_eq!(confirmed_prefix.as_str(), "ask not");
+                assert_eq!(volatile_tail.as_str(), "watch");
+                assert_eq!(revision, 2);
+            }
+            other => panic!("expected Partial, got {other:?}"),
+        }
+
+        // Emission 3: "watch" -> "what" flicker rewrites ONLY the tail.
+        eng.set_utterance_script(&utt, "ask not what");
+        let p3 = coord
+            .on_audio_frame(&utt, &voiced[..512], 1_064)
+            .await
+            .unwrap()
+            .expect("partial");
+        match p3 {
+            TranscriptEvent::Partial {
+                text,
+                confirmed_prefix,
+                volatile_tail,
+                ..
+            } => {
+                assert_eq!(text.as_str(), "ask not what");
+                assert_eq!(confirmed_prefix.as_str(), "ask not");
+                assert_eq!(volatile_tail.as_str(), "what");
+            }
+            other => panic!("expected Partial, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn secrets_straddling_the_prefix_tail_boundary_stay_redacted_ac055() {
+        let store = MimirStore::open_in_memory().unwrap();
+        let bus = EventBus::default();
+        let guard = Arc::new(SpeechGuard::default());
+        let eng = Arc::new(DeterministicLocalSttEngine::new("parakeet-coreml"));
+        let coord = SttCoordinator::new(eng.clone(), guard, store, bus, vec![]);
+
+        let voiced = vec![0.12f32; 16_000];
+
+        // --- Utterance A: the PIN cue fires mid-stream, arming the guard's
+        // 8 s sensitive-cooldown window. The next partial arrives INSIDE that
+        // window with raw digits in the streamed hypothesis: the guard masks
+        // the entire hypothesis, so no field may carry a raw secret token.
+        let utt_a = UtteranceId::new();
+        eng.set_utterance_script(&utt_a, "mimir my pin is");
+        let p1 = coord
+            .on_audio_frame(&utt_a, &voiced[..512], 10_000)
+            .await
+            .unwrap()
+            .expect("partial 1");
+        match &p1 {
+            TranscriptEvent::Partial {
+                text,
+                confirmed_prefix,
+                revision,
+                ..
+            } => {
+                assert_eq!(*revision, 1);
+                assert_eq!(confirmed_prefix.as_str(), ""); // first emission
+                assert!(text.as_str().contains("[REDACTED:PIN]"), "got {}", text.as_str());
+            }
+            other => panic!("expected Partial, got {other:?}"),
+        }
+
+        eng.set_utterance_script(&utt_a, "mimir my pin seven three one five");
+        let p2 = coord
+            .on_audio_frame(&utt_a, &voiced[..512], 10_032)
+            .await
+            .unwrap()
+            .expect("partial 2");
+        match &p2 {
+            TranscriptEvent::Partial {
+                text,
+                confirmed_prefix,
+                volatile_tail,
+                revision,
+                ..
+            } => {
+                assert_eq!(*revision, 2);
+                for field in [text.as_str(), confirmed_prefix.as_str(), volatile_tail.as_str()] {
+                    assert!(!field.contains("seven"), "leak in {field:?}");
+                    assert!(!field.contains("three"), "leak in {field:?}");
+                    assert!(!field.contains("one five"), "leak in {field:?}");
+                    assert!(
+                        field.is_empty() || field.contains("[REDACTED:"),
+                        "unmasked field {field:?}"
+                    );
+                }
+            }
+            other => panic!("expected Partial, got {other:?}"),
+        }
+
+        // --- Utterance B: once the cooldown expires the cue re-fires on the
+        // FULL hypothesis *before* the LocalAgreement-2 split, so it is the
+        // placeholder — not a raw digit — that gets confirmed into the
+        // prefix (guard-before-split, `SPEC-11`). The raw previews disagree
+        // after "mimir my pin" ("is" vs "seven"); only the guarded texts
+        // agree through the placeholder.
+        let utt_b = UtteranceId::new();
+        eng.set_utterance_script(&utt_b, "mimir my pin is");
+        let p3 = coord
+            .on_audio_frame(&utt_b, &voiced[..512], 30_000)
+            .await
+            .unwrap()
+            .expect("partial 3");
+        match &p3 {
+            TranscriptEvent::Partial {
+                text, confirmed_prefix, ..
+            } => {
+                assert_eq!(confirmed_prefix.as_str(), "");
+                assert!(text.as_str().contains("[REDACTED:PIN]"), "got {}", text.as_str());
+            }
+            other => panic!("expected Partial, got {other:?}"),
+        }
+
+        eng.set_utterance_script(&utt_b, "mimir my pin seven three one five");
+        let p4 = coord
+            .on_audio_frame(&utt_b, &voiced[..512], 39_500)
+            .await
+            .unwrap()
+            .expect("partial 4");
+        match &p4 {
+            TranscriptEvent::Partial {
+                text,
+                confirmed_prefix,
+                volatile_tail,
+                revision,
+                ..
+            } => {
+                assert_eq!(*revision, 2);
+                // Had the split run on the RAW hypothesis, the prefix would
+                // be "mimir my pin" and the raw digit "seven" would leak into
+                // the volatile tail.
+                assert!(
+                    confirmed_prefix.as_str().contains("[REDACTED:PIN]"),
+                    "prefix={}",
+                    confirmed_prefix.as_str()
+                );
+                for field in [text.as_str(), confirmed_prefix.as_str(), volatile_tail.as_str()] {
+                    assert!(!field.contains("seven"), "leak in {field:?}");
+                    assert!(!field.contains("three"), "leak in {field:?}");
+                    assert!(!field.contains("one five"), "leak in {field:?}");
+                    assert!(
+                        field.is_empty() || field.contains("[REDACTED:"),
+                        "unmasked field {field:?}"
+                    );
+                }
+            }
+            other => panic!("expected Partial, got {other:?}"),
+        }
     }
 }

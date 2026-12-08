@@ -24,11 +24,12 @@ app: icons
 install: app
 	@echo "Installing $(APP_NAME).app to /Applications..."
 	-@pkill -f '$(APP_NAME).app/Contents/MacOS/mimir' 2>/dev/null || true
+	-@pkill -f '$(APP_NAME).app/Contents/MacOS/mimird' 2>/dev/null || true
 	@sleep 0.4
 	rm -rf /Applications/$(APP_NAME).app
 	cp -R $(BUILD_DIR)/$(APP_NAME).app /Applications/$(APP_NAME).app
 	/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f /Applications/$(APP_NAME).app
-	@echo "Installed /Applications/$(APP_NAME).app"
+	@echo "Installed /Applications/$(APP_NAME).app (mimir client + mimird daemon; the next launch auto-starts the fresh daemon)"
 
 run: app
 	@echo "Launching $(BUILD_DIR)/$(APP_NAME).app..."

@@ -1,10 +1,10 @@
 //! `mimir-harness`: Automated spec-driven verification & deterministic scenario
-//! replay runner enforcing Gates 1–5 across `SPEC-00`–`SPEC-11` (`AC-001`–`AC-039`).
+//! replay runner enforcing Gates 1–5 across `SPEC-00`–`SPEC-12` (`AC-001`–`AC-059`).
 
 use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
 use mimir_actions::{PolicyGate, RecordingActionExecutor};
-use mimir_audio::{EnergySpectralVad, SpeechSegmentPipeline};
+use mimir_audio::{EnergySpectralVad, SpeechSegmentPipeline, StreamingResampler};
 use mimir_brain::{LlmRouter, LocalHeuristicLlmProvider, SlidingWindowBrain};
 use mimir_connectors::{
     load_plugin_descriptors_dir, GoogleWorkspaceCrateConnector, GwsTransportBackend,
@@ -71,7 +71,7 @@ async fn main() -> Result<()> {
     gate_4_static_security_and_guarded_text_scan(&repo_root)?;
     gate_5_performance_budgets().await?;
 
-    println!("\nALL 5 HARNESS GATES PASSED (SPEC-00..SPEC-11, AC-001..AC-039 VERIFIED).");
+    println!("\nALL 5 HARNESS GATES PASSED (SPEC-00..SPEC-12, AC-001..AC-059 VERIFIED).");
     Ok(())
 }
 
@@ -184,6 +184,7 @@ fn gate_2_crate_dag_boundaries(root: &Path) -> Result<()> {
         "mimir-skills",
         "mimir-connectors",
         "mimir-actions",
+        "mimir-ipc",
     ] {
         let cargo_toml =
             std::fs::read_to_string(root.join("crates").join(portable_crate).join("Cargo.toml"))?;
@@ -191,6 +192,16 @@ fn gate_2_crate_dag_boundaries(root: &Path) -> Result<()> {
             if cargo_toml.contains(forbidden_dep) {
                 bail!("Gate 2 failed: {portable_crate} depends on {forbidden_dep}");
             }
+        }
+    }
+
+    // v1.1 split-daemon invariant (`AC-059`): the headless `mimird` daemon
+    // crate must never link the UI stack — that is exactly what lets the
+    // HUD's entire WebKit helper tree tear down while capture continues.
+    let daemon_toml = std::fs::read_to_string(root.join("crates/mimir-daemon/Cargo.toml"))?;
+    for forbidden_daemon_dep in ["mimir-ui", "dioxus", "tray-icon", "muda"] {
+        if daemon_toml.contains(forbidden_daemon_dep) {
+            bail!("Gate 2 failed: mimir-daemon depends on {forbidden_daemon_dep}");
         }
     }
 
@@ -232,12 +243,15 @@ async fn run_single_yaml_scenario(root: &Path, scen_path: &Path) -> Result<()> {
     let raw = std::fs::read_to_string(scen_path)?;
     let kv = parse_simple_yaml_kv(&raw);
     let scen_id = kv.get("id").cloned().unwrap_or_else(|| "SCEN".to_string());
-    let context_mode = kv.get("context_mode").map(String::as_str).unwrap_or("SoloAmbient");
-    let granola_active = kv.get("granola_active").map(|v| v == "true").unwrap_or(false);
-    let spoken_transcript = kv
-        .get("spoken_transcript")
-        .cloned()
-        .unwrap_or_default();
+    let context_mode = kv
+        .get("context_mode")
+        .map(String::as_str)
+        .unwrap_or("SoloAmbient");
+    let granola_active = kv
+        .get("granola_active")
+        .map(|v| v == "true")
+        .unwrap_or(false);
+    let spoken_transcript = kv.get("spoken_transcript").cloned().unwrap_or_default();
 
     let tmp = tempfile::tempdir()?;
     let store = MimirStore::open_in_memory()?;
@@ -342,15 +356,53 @@ async fn run_single_yaml_scenario(root: &Path, scen_path: &Path) -> Result<()> {
         ..Default::default()
     };
 
-    // Synthesize 1.2s voiced waveform + 0.8s hangover silence to drive `mimir-audio` -> `mimir-stt` -> `mimir-guard` -> `mimir-context` -> `mimir-brain`!
-    let mut samples: Vec<f32> = (0..(16_000 * 12 / 10))
-        .map(|i| 0.25 * (2.0 * std::f32::consts::PI * 190.0 * (i as f32 / 16_000.0)).sin())
-        .collect();
-    samples.extend(vec![0.0f32; 16_000]);
+    // Synthesize the voiced waveform (+ optional leading/trailing silence) at
+    // the scenario's declared source rate. `16_000` (the v1.0 fixtures) pushes
+    // straight into the segmenter; any other rate routes through the
+    // production `StreamingResampler` so the Stage-0 pre-resampler noise
+    // floor + 3 s pre-roll participate exactly as in the `mimird` audio
+    // worker (`AC-052`), and Stage-1 withholds leading silence until the
+    // `earshot` cascade sustains voice (`AC-053`).
+    let source_rate: u32 = kv
+        .get("source_sample_rate")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(16_000);
+    let leading_silence_ms: u64 = kv
+        .get("leading_silence_ms")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let trailing_silence_ms: u64 = kv
+        .get("trailing_silence_ms")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1_000);
 
+    let mut raw: Vec<f32> = vec![0.0; (source_rate as u64 * leading_silence_ms / 1_000) as usize];
+    raw.extend((0..(source_rate as u64 * 12 / 10)).map(|i| {
+        0.25 * (2.0 * std::f32::consts::PI * 190.0 * (i as f32 / source_rate as f32)).sin()
+    }));
+    raw.extend(vec![
+        0.0;
+        (source_rate as u64 * trailing_silence_ms / 1_000)
+            as usize
+    ]);
+
+    // Stage-0 lives inside the production resampler; one instance serves the
+    // whole scenario so its telemetry covers every push (like the daemon).
+    let mut resampler = if source_rate == 16_000 {
+        None
+    } else {
+        Some(StreamingResampler::new(source_rate)?)
+    };
+    let mut samples = Vec::new();
+    resample_16k(&mut resampler, &raw, &mut samples)?;
+
+    // Drive `mimir-audio` -> `mimir-stt` -> `mimir-guard` -> `mimir-context` -> `mimir-brain`!
     let completed = pipe.push_samples(&samples, 2_000)?;
     if completed.len() != 1 {
-        bail!("{scen_id}: expected 1 speech segment, got {}", completed.len());
+        bail!(
+            "{scen_id}: expected 1 speech segment, got {}",
+            completed.len()
+        );
     }
     let seg = &completed[0];
     let saved_ogg = seg.audio_path.clone();
@@ -418,17 +470,27 @@ async fn run_single_yaml_scenario(root: &Path, scen_path: &Path) -> Result<()> {
         }
     }
 
-    if kv.get("expect_audio_scrubbed").map(|s| s == "true").unwrap_or(false) {
+    if kv
+        .get("expect_audio_scrubbed")
+        .map(|s| s == "true")
+        .unwrap_or(false)
+    {
         if let Some(p) = saved_ogg {
             if p.exists() {
-                bail!("{scen_id}: expected .ogg file {} to be scrubbed", p.display());
+                bail!(
+                    "{scen_id}: expected .ogg file {} to be scrubbed",
+                    p.display()
+                );
             }
         }
     }
 
     {
         let executed = exec.executed.lock().expect("lock");
-        if kv.get("expect_zero_actions").map(|s| s == "true").unwrap_or(false)
+        if kv
+            .get("expect_zero_actions")
+            .map(|s| s == "true")
+            .unwrap_or(false)
             && !executed.is_empty()
         {
             bail!("{scen_id}: expected 0 actions, got {:?}", *executed);
@@ -452,6 +514,183 @@ async fn run_single_yaml_scenario(root: &Path, scen_path: &Path) -> Result<()> {
         if !hud.skill_pills.iter().any(|p| &p.skill_id == exp_skill) {
             bail!("{scen_id}: expected HUD skill pill '{exp_skill}'");
         }
+    }
+
+    // v1.1 (`AC-053`/`AC-054`): adversarial broadband noise must never reach a
+    // Final transcript — either Stage-1 `earshot` withholds the burst while
+    // the re-armed cascade is asleep, or the completed segment is discarded by
+    // the Stage-2 spoken-language gate before Stage-3 STT ever runs.
+    if kv
+        .get("push_noise_probe")
+        .map(|s| s == "true")
+        .unwrap_or(false)
+    {
+        let mut rng = DeterministicNoise::new(0x5EED_C0DE);
+        let noise_raw: Vec<f32> = (0..(source_rate as u64 * 12 / 10))
+            .map(|_| 0.2 * rng.next_f32())
+            .collect();
+        let mut noise_16k = Vec::new();
+        resample_16k(&mut resampler, &noise_raw, &mut noise_16k)?;
+        let noise_completed = pipe.push_samples(&noise_16k, 8_000)?;
+        for seg in noise_completed {
+            let evt = stt
+                .on_speech_ended(
+                    &seg.utterance_id,
+                    &seg.pcm_16k,
+                    seg.started_at_ms,
+                    seg.ended_at_ms,
+                    seg.audio_path.clone(),
+                )
+                .await?;
+            if !matches!(evt, TranscriptEvent::Discarded { .. }) {
+                bail!(
+                    "{scen_id}: adversarial noise produced a transcript instead of a Stage-1/Stage-2 discard"
+                );
+            }
+        }
+        while let Ok(ev) = rx.try_recv() {
+            if let MimirEvent::Guard(GuardEvent::ScrubUtteranceAudio { ref utterance_id }) = ev {
+                pipe.scrub_utterance_audio(utterance_id)?;
+            }
+            hud.apply_event(ev);
+        }
+    }
+
+    // v1.1 cascade telemetry assertions (`AC-052`/`AC-053`): Stage-0 gates
+    // sub-floor silence inside the resampler and retroactively flushes the
+    // 3 s pre-roll on onset; Stage-1 wakes on sustained voice, replays its
+    // withheld backlog, and re-arms asleep after sustained quiet.
+    let stage1 = pipe.stage1_telemetry();
+    if let Some(min_wakeups) = kv
+        .get("expect_stage1_wakeups_min")
+        .and_then(|v| v.parse::<u64>().ok())
+    {
+        if stage1.wakeups < min_wakeups {
+            bail!(
+                "{scen_id}: expected >= {min_wakeups} Stage-1 wakeups, got {}",
+                stage1.wakeups
+            );
+        }
+    }
+    if let Some(min_withheld) = kv
+        .get("expect_stage1_withheld_frames_min")
+        .and_then(|v| v.parse::<u64>().ok())
+    {
+        if stage1.frames_withheld < min_withheld {
+            bail!(
+                "{scen_id}: expected >= {min_withheld} withheld Stage-1 frames, got {}",
+                stage1.frames_withheld
+            );
+        }
+    }
+    if let Some(min_sleeps) = kv
+        .get("expect_stage1_sleep_transitions_min")
+        .and_then(|v| v.parse::<u64>().ok())
+    {
+        if stage1.sleep_transitions < min_sleeps {
+            bail!(
+                "{scen_id}: expected >= {min_sleeps} Stage-1 sleep transitions, got {}",
+                stage1.sleep_transitions
+            );
+        }
+    }
+    if let Some(min_gated) = kv
+        .get("expect_stage0_gated_chunks_min")
+        .and_then(|v| v.parse::<u64>().ok())
+    {
+        let counters = resampler
+            .as_ref()
+            .map(|r| r.stage0_telemetry())
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "{scen_id}: Stage-0 assertions require a non-16k source_sample_rate"
+                )
+            })?;
+        if counters.gated_chunks < min_gated {
+            bail!(
+                "{scen_id}: expected >= {min_gated} Stage-0 gated chunks, got {}",
+                counters.gated_chunks
+            );
+        }
+    }
+    if let Some(min_flushes) = kv
+        .get("expect_stage0_ring_flushes_min")
+        .and_then(|v| v.parse::<u64>().ok())
+    {
+        let counters = resampler
+            .as_ref()
+            .map(|r| r.stage0_telemetry())
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "{scen_id}: Stage-0 assertions require a non-16k source_sample_rate"
+                )
+            })?;
+        if counters.ring_flushes < min_flushes {
+            bail!(
+                "{scen_id}: expected >= {min_flushes} Stage-0 pre-roll ring flushes, got {}",
+                counters.ring_flushes
+            );
+        }
+    }
+
+    // v1.1 (`REQ-BRN-08`, `AC-044`): drive the progressive block summary
+    // through the quiet-batch flush (Forming -> Refining with a `GuardedText`
+    // running summary) and the coalesce-window settle (Refining -> Settled),
+    // then assert the Timeline Rail HUD state (`AC-040`/`AC-041`).
+    if let Some(settle_after_ms) = kv
+        .get("settle_quiet_after_ms")
+        .and_then(|v| v.parse::<i64>().ok())
+    {
+        let ctx_snap = ctx_engine.snapshot();
+        let catalog = skill_reg.compact_catalog();
+        for step in 1..=3i64 {
+            let _ = brain
+                .on_quiet_tick(&ctx_snap, &catalog, 5_000 + settle_after_ms * step)
+                .await?;
+            while let Ok(ev) = rx.try_recv() {
+                hud.apply_event(ev);
+            }
+        }
+    }
+
+    if let Some(exp_blocks) = kv
+        .get("expect_timeline_blocks")
+        .and_then(|v| v.parse::<usize>().ok())
+    {
+        if hud.timeline.len() != exp_blocks {
+            bail!(
+                "{scen_id}: expected {exp_blocks} timeline blocks, got {}",
+                hud.timeline.len()
+            );
+        }
+    }
+    if let Some(exp_state) = kv.get("expect_block_state") {
+        match hud.timeline.back().and_then(|b| b.summary.as_ref()) {
+            Some(summary) => {
+                let actual = format!("{:?}", summary.state);
+                if &actual != exp_state {
+                    bail!("{scen_id}: expected block state {exp_state}, got {actual}");
+                }
+            }
+            None => bail!("{scen_id}: expected a block summary, got none"),
+        }
+    }
+    if kv
+        .get("expect_block_summary_nonempty")
+        .map(|s| s == "true")
+        .unwrap_or(false)
+    {
+        match hud.timeline.back().and_then(|b| b.summary.as_ref()) {
+            Some(summary) if !summary.text.is_empty() => {}
+            _ => bail!("{scen_id}: expected a non-empty running summary"),
+        }
+    }
+    let expect_live_edge = kv
+        .get("expect_hud_follows_live_edge")
+        .map(|s| s == "true")
+        .unwrap_or(false);
+    if expect_live_edge && !hud.follow_live_edge {
+        bail!("{scen_id}: HUD lost the live edge during the replay");
     }
 
     // Also verify untrusted Gmail prompt-injection rejection (`AC-022`).
@@ -485,6 +724,54 @@ fn parse_simple_yaml_kv(raw: &str) -> BTreeMap<String, String> {
         }
     }
     map
+}
+
+/// Converts raw scenario PCM to 16 kHz. `None` resampler (16 kHz sources)
+/// passes the samples through untouched — the exact v1.0 fixture path; any
+/// other source rate runs the production `StreamingResampler` (Stage-0 noise
+/// floor + 3 s pre-roll + decimation) in `2_048`-sample chunks, mirroring the
+/// `mimird` audio worker's DMA-sized pops (`AC-052`).
+fn resample_16k(
+    resampler: &mut Option<StreamingResampler>,
+    raw: &[f32],
+    out16: &mut Vec<f32>,
+) -> Result<()> {
+    out16.clear();
+    match resampler.as_mut() {
+        None => out16.extend_from_slice(raw),
+        Some(r) => {
+            for chunk in raw.chunks(2_048) {
+                let mut buf = Vec::new();
+                r.process_into(chunk, &mut buf)?;
+                out16.extend_from_slice(&buf);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Deterministic xorshift64* pseudo-noise for the adversarial non-speech
+/// probe — the same generator (and seed) as the `mimir-stt`
+/// spoken-language-gate unit tests, so the scenario and the gate's own
+/// fixtures agree on the synthetic noise class (`AC-054`).
+struct DeterministicNoise {
+    state: u64,
+}
+
+impl DeterministicNoise {
+    fn new(seed: u64) -> Self {
+        Self { state: seed.max(1) }
+    }
+
+    fn next_f32(&mut self) -> f32 {
+        let mut x = self.state;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.state = x;
+        let v = x.wrapping_mul(0x2545_F491_4F6C_DD1D);
+        ((v >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+    }
 }
 
 /// Gate 4: Static scan enforcing `GuardedText` compile-time boundary (`AC-034`),

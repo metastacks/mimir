@@ -1,86 +1,54 @@
-//! `mimir`: Background macOS Apple Silicon menu bar daemon & Popover HUD (`SPEC-00`–`SPEC-11`).
+//! `mimir`: ephemeral tray/HUD/CLI client of the `v1.1` split runtime
+//! (`SPEC-00` `REQ-IPC-02`, ADR-009, `AC-059`).
+//!
+//! The heavy pipeline (audio cascade, STT, brain, connectors) lives in the
+//! headless `mimird` daemon. This client attaches to it through
+//! [`mimir_ipc::IpcClientBridge`] — which exposes transparent
+//! `mimir_core::EventBus` semantics, so `mimir-ui` stays completely
+//! transport-agnostic with zero IPC code inside it (`AC-057`) — and
+//! auto-starts a detached `mimird` when no daemon is reachable yet.
+//! Exiting the client tears down its whole WebKit helper tree while the
+//! daemon keeps capturing audio without dropping a frame.
 //!
 //! Helpful CLI flags for testing & diagnostics:
-//! - `mimir`                        : Launch menu bar daemon (HUD pinned when `ui.start_pinned`)
-//! - `mimir --open`                 : Launch with top-right Popover HUD immediately open & pinned
+//! - `mimir`                        : Launch the tray/HUD client (attaching to `mimird`)
+//! - `mimir --open`                 : Launch with the Popover HUD immediately open & pinned
 //! - `mimir --background`           : Launch quietly in the menu bar with the HUD closed (login-item mode)
-//! - `mimir --install-login-item`   : Install the macOS LaunchAgent so Mimir starts at login (`--background`)
-//! - `mimir --uninstall-login-item` : Remove the Mimir macOS LaunchAgent login item
+//! - `mimir --socket <path>`        : Attach to a non-default daemon socket (tests, dev)
+//! - `mimir --install-login-item`   : Install the `io.mimir.app` client LaunchAgent (starts tray at login)
+//! - `mimir --uninstall-login-item` : Remove the Mimir client LaunchAgent login item
+//! - `mimir --install-daemon`       : Install the `io.mimir.daemon` LaunchAgent (starts mimird at login)
+//! - `mimir --uninstall-daemon`     : Remove the `io.mimir.daemon` LaunchAgent
 //! - `mimir --doctor`               : Run live diagnostics on mic inputs, Metal STT model, gws crate, Obsidian, slmrs, and guard
-//! - `mimir --download-model`       : Download default local Apple Metal Whisper model (`ggml-base.en.bin`, ~142 MB)
-//! - `mimir --headless-check`       : Fast non-GUI startup check
+//! - `mimir --download-model`       : Download the local Apple Metal Whisper model (`ggml-base.en.bin`, ~142 MB)
+//! - `mimir --headless-check`       : Fast non-GUI client smoke check
 
-use anyhow::Result;
-use mimir_actions::PolicyGate;
-use mimir_audio::{
-    list_hardware_input_devices, start_lock_free_mic_stream, DeviceSelector, EnergySpectralVad,
-    LiveMicCaptureHandle, SpeechSegmentPipeline, StreamingResampler,
-};
-use mimir_brain::{GeminiLlmProvider, LlmRouter, LocalHeuristicLlmProvider, SlidingWindowBrain};
+use anyhow::{Context, Result};
+use mimir_audio::list_hardware_input_devices;
 use mimir_connectors::{
-    load_plugin_descriptors_dir, CliStructuredConnector, GoogleWorkspaceCrateConnector,
-    GwsTransportBackend, LiveGwsHttpTransport, McpStreamableHttpConnector, ObsidianVaultConnector,
+    load_plugin_descriptors_dir, CliStructuredConnector, GwsTransportBackend, LiveGwsHttpTransport,
+    ObsidianVaultConnector,
 };
-use mimir_context::ContextEngine;
 use mimir_core::{
-    ActionOrigin, ActionRequest, AudioEvent, BrainEvent, ContextConnector, ContextProbe,
-    ContextQuery, EventBus, EventId, GuardEvent, MimirConfig, MimirEvent, MimirStore, OpenTarget,
-    RetrievalMode, SttEngine, TranscriptEvent, UiCommand, UtteranceId,
+    AudioEvent, ContextConnector, ContextQuery, EventBus, MimirConfig, MimirEvent, MimirStore,
+    RetrievalMode,
 };
 use mimir_guard::SpeechGuard;
+use mimir_ipc::{BridgeConfig, ClientKind, IpcClientBridge};
 use mimir_platform::{
     configure_macos_accessory_app, install_macos_launch_agent, uninstall_macos_launch_agent,
-    DesktopActionExecutor, GoogleMeetCompanionProbe, MeetExtensionPayload, PowerLifecycleEvent,
-    SystemMonitorEvent, SystemPowerAndDeviceMonitor,
+    LaunchAgentManager,
 };
-use mimir_skills::{SkillRegistry, SkillRunner};
-use mimir_stt::whisper_local::WhisperLocalSttEngine;
-use mimir_stt::{
-    ensure_default_whisper_model, DeterministicLocalSttEngine, SttCoordinator,
-    DEFAULT_WHISPER_MODEL_FILENAME,
-};
-use ringbuf::{traits::Consumer, HeapCons};
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use mimir_skills::SkillRegistry;
+use mimir_stt::{ensure_default_whisper_model, DEFAULT_WHISPER_MODEL_FILENAME};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
-fn now_unix_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-}
-
-/// Cross-task signal from the `SystemPowerAndDeviceMonitor` 2-second tick loop to the
-/// audio capture worker: bumping `generation` requests a microphone re-reconcile, and
-/// `force_restart` marks a sleep/wake transition where the `cpal` stream must be rebuilt
-/// even though the input device list is unchanged (`SPEC-07`, `REQ-UI-07`).
-#[derive(Default)]
-struct AudioReattachSignal {
-    generation: AtomicU64,
-    force_restart: AtomicBool,
-}
-
-impl AudioReattachSignal {
-    /// Requests a microphone re-reconcile; `force_restart` also rebuilds the capture stream.
-    fn request(&self, force_restart: bool) {
-        if force_restart {
-            self.force_restart.store(true, Ordering::Release);
-        }
-        self.generation.fetch_add(1, Ordering::Release);
-    }
-
-    /// Current request generation (incremented by every `request`).
-    fn generation(&self) -> u64 {
-        self.generation.load(Ordering::Acquire)
-    }
-
-    /// Consumes the sticky force-restart flag set by a `SystemWoke` transition.
-    fn take_force_restart(&self) -> bool {
-        self.force_restart.swap(false, Ordering::AcqRel)
-    }
-}
+/// How long the client waits for an auto-started `mimird` to bind its socket
+/// before giving up (spawns are cold on first login).
+const DAEMON_AUTOSTART_TIMEOUT_MS: u64 = 10_000;
 
 fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -93,16 +61,19 @@ fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!(
-            "Mimir — Ambient Apple Silicon Menu Bar Audio & Context Companion\n\n\
+            "Mimir — Ambient Apple Silicon Menu Bar Audio & Context Companion (v1.1 split client)\n\n\
              Usage:\n  \
-               mimir                        Launch in macOS menu bar\n  \
-               mimir --open                 Launch with top-right Popover HUD open & pinned\n  \
+               mimir                        Launch the tray/HUD client (attaching to mimird)\n  \
+               mimir --open                 Launch with the top-right Popover HUD open & pinned\n  \
                mimir --background           Launch quietly in the menu bar with HUD closed (login-item mode)\n  \
-               mimir --install-login-item   Install macOS LaunchAgent so Mimir starts at login\n  \
-               mimir --uninstall-login-item Remove the Mimir macOS LaunchAgent login item\n  \
+               mimir --socket <path>        Attach to a non-default daemon socket\n  \
+               mimir --install-login-item   Install the io.mimir.app client LaunchAgent\n  \
+               mimir --uninstall-login-item Remove the io.mimir.app client LaunchAgent\n  \
+               mimir --install-daemon       Install the io.mimir.daemon daemon LaunchAgent\n  \
+               mimir --uninstall-daemon     Remove the io.mimir.daemon daemon LaunchAgent\n  \
                mimir --doctor               Run live diagnostics across mic, STT, gws, Obsidian, slmrs, and guard\n  \
                mimir --download-model       Download local Apple Metal STT model (ggml-base.en.bin)\n  \
-               mimir --headless-check       Fast non-GUI smoke check"
+               mimir --headless-check       Fast non-GUI client smoke check"
         );
         return Ok(());
     }
@@ -114,9 +85,12 @@ fn main() -> Result<()> {
     let background_mode = args.iter().any(|a| a == "--background");
     let install_login_item = args.iter().any(|a| a == "--install-login-item");
     let uninstall_login_item = args.iter().any(|a| a == "--uninstall-login-item");
+    let install_daemon = args.iter().any(|a| a == "--install-daemon");
+    let uninstall_daemon = args.iter().any(|a| a == "--uninstall-daemon");
+    let socket_override = flag_value(&args, "--socket").map(PathBuf::from);
 
     let data_dir = MimirConfig::default_data_dir();
-    let models_dir = cfg_models_dir(&data_dir);
+    let models_dir = data_dir.join("models");
 
     if download_only {
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -134,21 +108,48 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    // macOS LaunchAgent login-item management (`SPEC-07`, `REQ-UI-08`): plain `std::fs`
-    // plist writes with zero `launchctl` / shell spawns. `launchd` picks the plist up at
-    // login (RunAtLoad) and starts Mimir with `--background` so the HUD stays closed.
+    // Client LaunchAgent login-item management (`SPEC-07`, `REQ-UI-08`): plain
+    // `std::fs` plist writes with zero `launchctl` / shell spawns. The v1.1
+    // split keeps this login item for the ephemeral tray client; the always-on
+    // headless daemon has its own `io.mimir.daemon` LaunchAgent
+    // (`mimird --install-daemon`, `REQ-PLT-02`).
     if install_login_item || uninstall_login_item {
         if install_login_item {
             let exe = std::env::current_exe()?;
             let plist = install_macos_launch_agent(&exe)?;
-            println!("Installed Mimir login item (LaunchAgent): {}", plist.display());
-            println!("Mimir will start quietly in the menu bar at login (RunAtLoad, KeepAlive off).");
+            println!(
+                "Installed Mimir client login item (LaunchAgent): {}",
+                plist.display()
+            );
+            println!("The tray client will start quietly in the menu bar at login (RunAtLoad, KeepAlive off).");
         }
         if uninstall_login_item {
             if uninstall_macos_launch_agent()? {
-                println!("Removed Mimir login item (LaunchAgent).");
+                println!("Removed Mimir client login item (LaunchAgent).");
             } else {
-                println!("No Mimir login item (LaunchAgent) was installed.");
+                println!("No Mimir client login item (LaunchAgent) was installed.");
+            }
+        }
+        return Ok(());
+    }
+
+    // Convenience passthrough so `mimir --install-daemon` manages the headless
+    // daemon's own LaunchAgent without needing the raw `mimird` binary path
+    // (`REQ-PLT-02`).
+    if install_daemon || uninstall_daemon {
+        let manager = LaunchAgentManager::new()?;
+        if install_daemon {
+            let daemon =
+                resolve_mimird_binary().context("resolving the mimird daemon binary to install")?;
+            let plist = manager.install_daemon_launch_agent(&daemon)?;
+            println!("Installed mimird LaunchAgent: {}", plist.display());
+            println!("mimird will start quietly at login (RunAtLoad, KeepAlive off, E-core QOS_CLASS_UTILITY).");
+        }
+        if uninstall_daemon {
+            if manager.uninstall_daemon_launch_agent()? {
+                println!("Removed mimird LaunchAgent.");
+            } else {
+                println!("No mimird LaunchAgent was installed.");
             }
         }
         return Ok(());
@@ -156,161 +157,84 @@ fn main() -> Result<()> {
 
     let cfg_path = data_dir.join("config.toml");
     let cfg = MimirConfig::load_or_default(&cfg_path)?;
-    let store = MimirStore::open(&data_dir.join("mimir.db"))?;
-    let bus = EventBus::new(2048);
-    let guard = Arc::new(SpeechGuard::new(cfg.guard.clone()));
-
-    // Build read-only connectors: embedded `google-workspace` crate + Obsidian FTS5 + `plugins/*.toml`.
-    let mut connectors: Vec<Arc<dyn ContextConnector>> = Vec::new();
-    let gws_transport = Arc::new(LiveGwsHttpTransport::new());
-    let gws_conn = Arc::new(GoogleWorkspaceCrateConnector::new(
-        cfg.connectors.gws_default_config_dir.clone(),
-        cfg.connectors.gws_profiles.clone(),
-        Some(data_dir.join("discovery_cache")),
-        gws_transport.clone(),
-        guard.clone(),
-    ));
-    connectors.push(gws_conn.clone());
-
-    let obs_conn = Arc::new(ObsidianVaultConnector::new(
-        cfg.connectors.obsidian_vaults.clone(),
-        store.clone(),
-        guard.clone(),
-    ));
-    connectors.push(obs_conn.clone());
-
-    let plugins_dir = cfg
-        .connectors
-        .plugins_dir
-        .clone()
-        .unwrap_or_else(|| resolve_bundled_dir("plugins"));
-    let mut slmrs_conn_opt: Option<Arc<dyn ContextConnector>> = None;
-    if let Ok(descs) = load_plugin_descriptors_dir(&plugins_dir) {
-        for desc in descs {
-            match desc.plugin.transport.as_str() {
-                "mcp" => {
-                    if let Ok(c) = McpStreamableHttpConnector::from_descriptor(&desc, guard.clone())
-                    {
-                        connectors.push(Arc::new(c));
-                    }
-                }
-                "cli_json" if desc.plugin.id != "obsidian" => {
-                    let is_slmrs = desc.plugin.id == "slmrs";
-                    if let Ok(c) = CliStructuredConnector::from_descriptor(desc, guard.clone()) {
-                        let arc_c: Arc<dyn ContextConnector> = Arc::new(c);
-                        if is_slmrs {
-                            slmrs_conn_opt = Some(arc_c.clone());
-                        }
-                        connectors.push(arc_c);
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-
-    let skill_registry = Arc::new(SkillRegistry::new());
-    let bundled_skills_dir = resolve_bundled_dir("skills");
-    let _ = skill_registry.load_skills_dir(&bundled_skills_dir, false);
-    for dir in &cfg.connectors.skills_dirs {
-        let _ = skill_registry.load_skills_dir(dir, true);
-    }
 
     if headless_smoke {
+        let skills = count_registered_skills(&cfg);
         let mics = list_hardware_input_devices();
+        let socket = socket_override
+            .clone()
+            .or_else(|| mimir_ipc::default_socket_path().ok());
         tracing::info!(
-            "Mimir headless check OK: {} audio inputs detected, {} skills registered",
+            "Mimir client headless check OK: {} audio inputs detected, {} skills registered, daemon socket {}",
             mics.len(),
-            skill_registry.compact_catalog().len()
+            skills,
+            socket
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "<unresolvable>".to_string())
         );
         return Ok(());
     }
 
     if run_doctor {
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()?;
-        return rt.block_on(run_live_doctor(
-            &cfg,
-            &models_dir,
-            &guard,
-            &gws_transport,
-            &obs_conn,
-            slmrs_conn_opt,
-            &skill_registry,
-        ));
+        return run_doctor_command(&cfg, &data_dir, &models_dir);
     }
 
-    let action_executor = Arc::new(DesktopActionExecutor);
-    let policy_gate = Arc::new(PolicyGate::new(
-        cfg.actions.clone(),
-        action_executor,
-        store.clone(),
-        bus.clone(),
-    ));
-    let skill_runner = Arc::new(SkillRunner::new(
-        skill_registry.clone(),
-        policy_gate.clone(),
-        connectors.clone(),
-        guard.clone(),
-        bus.clone(),
-    ));
-
-    let meet_probe = GoogleMeetCompanionProbe::new();
-    let probes: Vec<Arc<dyn ContextProbe>> = vec![Arc::new(meet_probe.clone())];
-    let context_engine = Arc::new(ContextEngine::new(probes, bus.clone()));
-
-    let fast_llm: Arc<dyn mimir_core::LlmProvider> =
-        if cfg.brain.fast_provider == "heuristic-local" {
-            Arc::new(LocalHeuristicLlmProvider)
-        } else {
-            Arc::new(GeminiLlmProvider::new(cfg.brain.gemini_fast_model.clone()))
-        };
-    let deep_llm: Arc<dyn mimir_core::LlmProvider> =
-        if cfg.brain.deep_provider == "heuristic-local" {
-            Arc::new(LocalHeuristicLlmProvider)
-        } else {
-            Arc::new(GeminiLlmProvider::new(cfg.brain.gemini_deep_model.clone()))
-        };
-    let router = Arc::new(LlmRouter::new(fast_llm, deep_llm));
-
-    let brain = Arc::new(SlidingWindowBrain::new(
-        cfg.brain.clone(),
-        router,
-        skill_runner,
-        connectors,
-        guard.clone(),
-        bus.clone(),
-    ));
-
-    // Register lazy Apple Metal Whisper model if cached (0 MB Metal VRAM & 0% GPU while idle;
-    // loads on first speech in ~80 ms and unloads automatically after idle timeout).
-    let cached_whisper_path = models_dir.join(DEFAULT_WHISPER_MODEL_FILENAME);
-    let initial_stt_engine: Arc<dyn SttEngine> = if cached_whisper_path.is_file() {
-        match WhisperLocalSttEngine::new_lazy(&cached_whisper_path) {
-            Ok(eng) => {
-                tracing::info!(
-                    "Registered lazy Apple Metal STT model (0 MB idle VRAM): {}",
-                    cached_whisper_path.display()
-                );
-                Arc::new(eng)
-            }
-            Err(e) => {
-                tracing::warn!("Whisper model init failed ({e}), starting with fallback engine");
-                Arc::new(DeterministicLocalSttEngine::new("warming-up"))
-            }
-        }
-    } else {
-        Arc::new(DeterministicLocalSttEngine::new("downloading-whisper-metal"))
+    // ── Attach to the headless mimird daemon (`REQ-IPC-02`, `AC-057`) ──────
+    let socket_path = match socket_override {
+        Some(p) => p,
+        None => mimir_ipc::default_socket_path()?,
     };
 
-    let stt = Arc::new(SttCoordinator::new(
-        initial_stt_engine,
-        guard.clone(),
-        store.clone(),
-        bus.clone(),
-        cfg.stt.custom_vocabulary.clone(),
-    ));
+    // The local in-process `EventBus` the transport-agnostic `mimir-ui` HUD
+    // consumes — exactly like the v1.0 monolith. The pump below shuttles
+    // events and commands across `mimir.sock`, so zero IPC code lives inside
+    // `mimir-ui`.
+    let bus = EventBus::new(2048);
+
+    // The `IpcClientBridge` supervisor task is bound to the Tokio runtime it
+    // is spawned on, so the bridge + pump live on one dedicated background
+    // thread whose runtime stays alive for the whole process lifetime. The
+    // thread attaches (auto-starting a detached `mimird` when needed), hands
+    // the hydrated `UiSnapshot` back to main, then keeps pumping
+    // events/commands.
+    let pump_socket = socket_path.clone();
+    let pump_bus = bus.clone();
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<mimir_core::UiSnapshot>>(1);
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("ipc pump runtime");
+        rt.block_on(async move {
+            let bridge = match attach_or_autostart_daemon(&pump_socket).await {
+                Ok(bridge) => bridge,
+                Err(err) => {
+                    let _ = ready_tx.send(Err(err));
+                    return;
+                }
+            };
+            let _ = ready_tx.send(Ok(bridge.snapshot()));
+            ipc_pump(bridge, pump_bus).await;
+        });
+    });
+    let snap = ready_rx
+        .recv_timeout(Duration::from_millis(DAEMON_AUTOSTART_TIMEOUT_MS + 30_000))
+        .map_err(|_| anyhow::anyhow!("the mimird attach thread did not report back"))??;
+
+    // Hydrate the essentials from the daemon's `UiSnapshot` so the HUD shows
+    // the live mic / context state immediately on attach (full event history
+    // streams in live from here on).
+    bus.publish(MimirEvent::ContextChanged(snap.context.clone()));
+    bus.publish(MimirEvent::Audio(AudioEvent::DeviceAttached {
+        device_uid: "hydrated-from-snapshot".to_string(),
+        display_name: snap.active_mic_name.clone(),
+        sample_rate: 48_000,
+    }));
+    tracing::info!(
+        snapshot_revision = snap.revision,
+        active_mic = %snap.active_mic_name,
+        "hydrated from mimird UiSnapshot"
+    );
 
     let available_mics: Vec<String> = list_hardware_input_devices()
         .into_iter()
@@ -319,524 +243,249 @@ fn main() -> Result<()> {
 
     configure_macos_accessory_app();
 
-    // Background Obsidian vault indexer & live `notify` watcher.
-    let obs_bg = obs_conn.clone();
-    std::thread::spawn(move || {
-        let _ = obs_bg.index_all_vaults();
-        let _watcher = obs_bg.start_watcher().ok();
-        loop {
-            std::thread::park();
-        }
-    });
-
-    // Background Tokio runtime driving model auto-bootstrap, Meet probe, Brain, and Audio/STT.
-    let bg_bus = bus.clone();
-    let bg_cfg = cfg.clone();
-    let bg_store = store.clone();
-    std::thread::spawn(move || {
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-            .expect("tokio runtime");
-
-        rt.block_on(async move {
-            // Auto-download & hot-swap Apple Metal Whisper model on first run (`AC-007`)!
-            if !cached_whisper_path.is_file() {
-                let stt_boot = stt.clone();
-                let bus_boot = bg_bus.clone();
-                let models_dir_boot = models_dir.clone();
-                tokio::spawn(async move {
-                    bus_boot.publish(MimirEvent::Brain(BrainEvent::InterpretationNote {
-                        id: EventId::new(),
-                        timestamp_ms: now_unix_ms(),
-                        utterance_ids: Vec::new(),
-                        summary: "First-run setup: downloading Apple Metal STT model (ggml-base.en.bin, ~142 MB)…"
-                            .to_string(),
-                        extracted_entities: Vec::new(),
-                        triggered_searches: Vec::new(),
-                    }));
-                    match ensure_default_whisper_model(&models_dir_boot).await {
-                        Ok(path) => match WhisperLocalSttEngine::new_lazy(&path) {
-                            Ok(eng) => {
-                                stt_boot.swap_engine(Arc::new(eng));
-                                bus_boot.publish(MimirEvent::Brain(BrainEvent::InterpretationNote {
-                                    id: EventId::new(),
-                                    timestamp_ms: now_unix_ms(),
-                                    utterance_ids: Vec::new(),
-                                    summary: "Apple Metal Whisper STT ready (lazy GPU mode) — speak into your mic anytime!"
-                                        .to_string(),
-                                    extracted_entities: Vec::new(),
-                                    triggered_searches: Vec::new(),
-                                }));
-                            }
-                            Err(e) => tracing::warn!("Failed loading downloaded Whisper model: {e}"),
-                        },
-                        Err(e) => tracing::warn!("Auto-download of Whisper model failed: {e}"),
-                    }
-                });
-            }
-
-            let ws_port = bg_cfg.ui.meet_extension_ws_port;
-            let meet_server = meet_probe.clone();
-            tokio::spawn(async move {
-                let _ = meet_server.serve_localhost(ws_port).await;
-            });
-
-            // Coordinator event subscriber
-            let mut rx = bg_bus.subscribe();
-            let brain_loop = brain.clone();
-            let ctx_loop = context_engine.clone();
-            let skills_loop = skill_registry.clone();
-            let gate_loop = policy_gate.clone();
-            let guard_loop = guard.clone();
-            let meet_sim = meet_probe.clone();
-            let stt_sim = stt.clone();
-            let bus_sim = bg_bus.clone();
-            tokio::spawn(async move {
-                loop {
-                    let ev = match rx.recv().await {
-                        Ok(ev) => ev,
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                            tracing::warn!(
-                                "Coordinator event subscriber lagged by {skipped} events; continuing"
-                            );
-                            continue;
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                    };
-                    let now = now_unix_ms();
-                    match ev {
-                        MimirEvent::Audio(AudioEvent::AudioFrameChunk {
-                            utterance_id,
-                            pcm_16k,
-                            timestamp_ms,
-                            ..
-                        }) => {
-                            let _ = stt_sim
-                                .on_audio_frame(&utterance_id, &pcm_16k, timestamp_ms)
-                                .await;
-                        }
-                        MimirEvent::Transcript(TranscriptEvent::Final {
-                            utterance_id,
-                            text,
-                            quarantined_secret,
-                            ..
-                        }) => {
-                            let catalog = skills_loop.compact_catalog();
-                            let dec = ctx_loop.classify_utterance(&utterance_id, &text, &catalog);
-                            let conf_pct = (dec.score * 100.0).round() as u8;
-                            let ctx_snap = ctx_loop.snapshot();
-                            let _ = brain_loop
-                                .ingest_utterance(
-                                    utterance_id,
-                                    text,
-                                    quarantined_secret,
-                                    dec.classification,
-                                    conf_pct,
-                                    &ctx_snap,
-                                    &catalog,
-                                    now,
-                                )
-                                .await;
-                        }
-                        MimirEvent::Ui(cmd) => match cmd {
-                            UiCommand::QuitApp => {
-                                // Release Apple Metal Whisper residency sets cleanly before process exit
-                                // so C++ global ggml_metal_device destructor never hits GGML_ASSERT.
-                                stt_sim.swap_engine(Arc::new(DeterministicLocalSttEngine::new("shutdown")));
-                                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                                std::process::exit(0);
-                            }
-                            UiCommand::TriggerPushToTalk => {
-                                ctx_loop.arm_push_to_talk_hotkey();
-                            }
-                            UiCommand::ClearSensitiveCooldown => {
-                                guard_loop.clear_cooldown();
-                            }
-                            UiCommand::SimulateMeetState { in_call, muted } => {
-                                meet_sim.update(
-                                    MeetExtensionPayload {
-                                        in_call,
-                                        muted,
-                                        title: in_call.then(|| "Simulated Google Meet".to_string()),
-                                        url: in_call.then(|| "https://meet.google.com/sim-test-call".to_string()),
-                                    },
-                                    now,
-                                );
-                                let _ = ctx_loop.refresh(now).await;
-                            }
-                            UiCommand::SimulateSpokenUtterance { raw_speech } => {
-                                guard_loop.clear_cooldown();
-                                let uid = UtteranceId::new();
-                                let verdict = guard_loop.sanitize_final(&raw_speech, now);
-                                if verdict.text.has_redactions() {
-                                    bus_sim.publish(MimirEvent::Guard(GuardEvent::SecretRedacted {
-                                        utterance_id: Some(uid.clone()),
-                                        kinds: verdict.text.redactions().to_vec(),
-                                        cooldown_armed_ms: verdict.arm_cooldown_ms,
-                                    }));
-                                }
-                                bus_sim.publish(MimirEvent::Transcript(TranscriptEvent::Final {
-                                    utterance_id: uid,
-                                    text: verdict.text,
-                                    quarantined_secret: verdict.quarantine_utterance,
-                                    language: "en".to_string(),
-                                    words: Vec::new(),
-                                    started_at_ms: now - 1_000,
-                                    ended_at_ms: now,
-                                    audio_path: None,
-                                    engine_id: "simulated-voice".to_string(),
-                                    inference_ms: 1,
-                                }));
-                            }
-                            UiCommand::SubmitTextPrompt { raw_text } => {
-                                let safe = guard_loop.sanitize_outbound(&raw_text);
-                                let ctx_snap = ctx_loop.snapshot();
-                                let _ = brain_loop
-                                    .handle_direct_request(None, &safe, 100, &ctx_snap, now)
-                                    .await;
-                            }
-                            UiCommand::ResolveUserPrompt {
-                                prompt_id,
-                                selected_option_id,
-                                ..
-                            } => {
-                                let _ = gate_loop
-                                    .resolve_prompt(&prompt_id, selected_option_id.as_deref(), now)
-                                    .await;
-                            }
-                            UiCommand::OpenContextTarget(target) => match target {
-                                OpenTarget::Url(url) | OpenTarget::AppDeepLink(url) => {
-                                    let _ = gate_loop
-                                        .evaluate_and_execute(
-                                            ActionRequest::OpenUrl {
-                                                url,
-                                                label: "Context Card".to_string(),
-                                                origin: ActionOrigin::VerifiedUserUiInput,
-                                            },
-                                            now,
-                                        )
-                                        .await;
-                                }
-                                OpenTarget::LocalFile(path) => {
-                                    let _ = gate_loop
-                                        .evaluate_and_execute(
-                                            ActionRequest::OpenFile {
-                                                path,
-                                                prefer_obsidian: true,
-                                                origin: ActionOrigin::VerifiedUserUiInput,
-                                            },
-                                            now,
-                                        )
-                                        .await;
-                                }
-                                OpenTarget::None => {}
-                            },
-                            _ => {}
-                        },
-                        _ => {}
-                    }
-                }
-            });
-
-            // Cross-task microphone re-attach signal (power/device monitor -> audio worker).
-            let audio_reattach = Arc::new(AudioReattachSignal::default());
-
-            // Periodic quiet-batch, context refresh, idle Metal STT unload, and system
-            // sleep/wake + input hot-plug recovery loop (`SPEC-07`, `REQ-UI-07`).
-            let brain_tick = brain.clone();
-            let ctx_tick = context_engine.clone();
-            let skills_tick = skill_registry.clone();
-            let stt_tick = stt.clone();
-            let reattach_tick = audio_reattach.clone();
-            let idle_unload_ms = i64::from(bg_cfg.stt.unload_after_idle_mins.unwrap_or(2)) * 60_000;
-            tokio::spawn(async move {
-                let mut power_monitor = SystemPowerAndDeviceMonitor::new();
-                let mut interval = tokio::time::interval(std::time::Duration::from_secs(2));
-                loop {
-                    interval.tick().await;
-                    let now = now_unix_ms();
-
-                    // Detect macOS sleep/wake (wall clock ran > 4 s ahead of the frozen
-                    // monotonic clock across this tick) and USB mic hot-plug topology
-                    // changes, then ask the audio worker to re-attach the desired
-                    // microphone so capture resumes without user interaction
-                    // (`AudioEvent::DeviceAttached` / `AudioEvent::DeviceFallback`).
-                    let input_uids: Vec<String> = list_hardware_input_devices()
-                        .into_iter()
-                        .map(|d| d.uid)
-                        .collect();
-                    for monitor_evt in power_monitor.tick(&input_uids) {
-                        match monitor_evt {
-                            SystemMonitorEvent::PowerLifecycle(PowerLifecycleEvent::SystemWoke) => {
-                                tracing::info!(
-                                    "System sleep/wake detected: re-attaching microphone"
-                                );
-                                reattach_tick.request(true);
-                            }
-                            SystemMonitorEvent::DeviceTopology(change) => {
-                                tracing::info!(
-                                    "Input device topology changed (added {:?}, removed {:?}): re-reconciling microphone",
-                                    change.added_uids,
-                                    change.removed_uids
-                                );
-                                reattach_tick.request(false);
-                            }
-                        }
-                    }
-
-                    let ctx_snap = ctx_tick.refresh(now).await.unwrap_or_default();
-                    let catalog = skills_tick.compact_catalog();
-                    let _ = brain_tick.on_quiet_tick(&ctx_snap, &catalog, now).await;
-                    if idle_unload_ms > 0 {
-                        stt_tick.maybe_unload_idle(now, idle_unload_ms);
-                    }
-                }
-            });
-
-            // Audio capture & VAD segmenter worker with live microphone switching plus
-            // macOS sleep/wake and USB mic hot-plug recovery (`SPEC-07`, `REQ-UI-07`).
-            let mut pipeline = SpeechSegmentPipeline::new(
-                bg_cfg.audio.clone(),
-                Some(data_dir.join("audio")),
-                Box::new(EnergySpectralVad::default()),
-                bg_store,
-                bg_bus.clone(),
-            );
-            let mut ctrl_rx = bg_bus.subscribe();
-            let reattach_signal = audio_reattach.clone();
-            let mut observed_reattach_gen = reattach_signal.generation();
-            let mut device_selector = DeviceSelector::new(
-                bg_cfg.audio.pinned_device_uid.clone(),
-                bg_cfg.audio.fallback_device_uids.clone(),
-            );
-            let mut active_device_uid: Option<String> = None;
-            let mut active_stream: Option<(LiveMicCaptureHandle, HeapCons<f32>)> = None;
-            let mut resampler: Option<StreamingResampler> = None;
-            let mut scratch = vec![0.0f32; 8192];
-            let mut pcm_16k_buf = Vec::with_capacity(4096);
-
-            // Initial attach: resolve pinned -> configured fallbacks -> system default and
-            // publish `AudioEvent::DeviceAttached` so the HUD shows the real active mic.
-            reconcile_microphone(
-                &mut device_selector,
-                true,
-                &mut active_device_uid,
-                &mut active_stream,
-                &bg_bus,
-            );
-
-            loop {
-                while let Ok(ev) = ctrl_rx.try_recv() {
-                    match ev {
-                        MimirEvent::Guard(GuardEvent::ScrubUtteranceAudio { utterance_id }) => {
-                            let _ = pipeline.scrub_utterance_audio(&utterance_id);
-                        }
-                        MimirEvent::Ui(UiCommand::SelectMicrophone { device_uid }) => {
-                            device_selector.pinned_uid = Some(device_uid);
-                            reconcile_microphone(
-                                &mut device_selector,
-                                true,
-                                &mut active_device_uid,
-                                &mut active_stream,
-                                &bg_bus,
-                            );
-                            resampler = None;
-                        }
-                        _ => {}
-                    }
-                }
-
-                // Sleep/wake or input hot-plug signal from the periodic monitor loop:
-                // cleanly re-attach the desired microphone. A system wake forces a full
-                // stream rebuild even when the device list is unchanged, because
-                // CoreAudio streams can come back silent after a sleep transition.
-                let reattach_gen = reattach_signal.generation();
-                if reattach_gen != observed_reattach_gen {
-                    observed_reattach_gen = reattach_gen;
-                    let force_restart = reattach_signal.take_force_restart();
-                    tracing::info!(
-                        "Re-attaching microphone after wake/hot-plug (force_restart={force_restart})"
-                    );
-                    reconcile_microphone(
-                        &mut device_selector,
-                        force_restart,
-                        &mut active_device_uid,
-                        &mut active_stream,
-                        &bg_bus,
-                    );
-                    resampler = None;
-                }
-
-                if bg_bus.is_privacy_paused() {
-                    if active_stream.is_some() {
-                        active_stream = None;
-                        resampler = None;
-                        bg_bus.publish(MimirEvent::Audio(AudioEvent::CapturePaused {
-                            reason: mimir_core::PauseReason::UserPrivacyToggle,
-                        }));
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-                    continue;
-                } else if active_stream.is_none() {
-                    // Resume after privacy pause, or retry while no input device is
-                    // attached (e.g. USB mic not yet replugged).
-                    reconcile_microphone(
-                        &mut device_selector,
-                        true,
-                        &mut active_device_uid,
-                        &mut active_stream,
-                        &bg_bus,
-                    );
-                    resampler = None;
-                }
-
-                if let Some((ref handle, ref mut cons)) = active_stream {
-                    let read_n = cons.pop_slice(&mut scratch);
-                    if read_n > 0 {
-                        let raw_chunk = &scratch[..read_n];
-                        // Stage-0 pre-resample silence shortcut when idle & HUD hidden:
-                        // skips resampling + VAD framing on dead-quiet chunks (< -48 dBFS).
-                        let skip_silence = !pipeline.is_speech_active()
-                            && !bg_bus.is_ui_visible()
-                            && {
-                                let mean_sq = raw_chunk.iter().map(|s| s * s).sum::<f32>()
-                                    / (read_n as f32);
-                                mean_sq < (0.004 * 0.004)
-                            };
-
-                        if !skip_silence {
-                            let needs_new = resampler
-                                .as_ref()
-                                .map(|r| r.source_rate() != handle.sample_rate)
-                                .unwrap_or(true);
-                            if needs_new {
-                                resampler = StreamingResampler::new(handle.sample_rate).ok();
-                            }
-                            if let Some(ref mut r) = resampler {
-                                if r.process_into(raw_chunk, &mut pcm_16k_buf).is_ok()
-                                    && !pcm_16k_buf.is_empty()
-                                {
-                                    let now = now_unix_ms();
-                                    if let Ok(completed) =
-                                        pipeline.push_samples(&pcm_16k_buf, now)
-                                    {
-                                        for seg in completed {
-                                            let _ = stt
-                                                .on_speech_ended(
-                                                    &seg.utterance_id,
-                                                    &seg.pcm_16k,
-                                                    seg.started_at_ms,
-                                                    seg.ended_at_ms,
-                                                    seg.audio_path,
-                                                )
-                                                .await;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // Adaptive wake cadence: 32 ms during active speech or open HUD, 64 ms when idle.
-                let sleep_ms = if pipeline.is_speech_active() || bg_bus.is_ui_visible() {
-                    32
-                } else {
-                    64
-                };
-                tokio::time::sleep(std::time::Duration::from_millis(sleep_ms)).await;
-            }
-        });
-    });
-
-    // `--background` (login-item mode) overrides `start_pinned` so LaunchAgent startup
-    // stays quietly in the menu bar without popping the HUD (`SPEC-07`, `REQ-UI-08`).
+    // `--background` (login-item mode) overrides `start_pinned` so LaunchAgent
+    // startup stays quietly in the menu bar without popping the HUD
+    // (`SPEC-07`, `REQ-UI-08`).
     let start_pinned = (cfg.ui.start_pinned || force_open) && !background_mode;
-    mimir_ui::launch_menubar_hud(bus, cfg.ui.width, cfg.ui.height, start_pinned, available_mics);
+    mimir_ui::launch_menubar_hud(
+        bus,
+        cfg.ui.width,
+        cfg.ui.height,
+        start_pinned,
+        available_mics,
+    );
     Ok(())
 }
 
-fn cfg_models_dir(data_dir: &std::path::Path) -> PathBuf {
-    data_dir.join("models")
-}
-
-/// Resolves bundled `skills/` or `plugins/` directories inside `Mimir.app/Contents/Resources/`
-/// when launched as a native macOS app bundle, falling back to `./<name>` in local dev builds.
-fn resolve_bundled_dir(name: &str) -> PathBuf {
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(macos_dir) = exe.parent() {
-            let bundle_res = macos_dir.join("../Resources").join(name);
-            if bundle_res.is_dir() {
-                return bundle_res;
-            }
-        }
-    }
-    PathBuf::from(name)
-}
-
-/// Re-resolves the desired microphone via `DeviceSelector` (pinned mic -> configured
-/// fallbacks -> system default), (re)attaches the lock-free capture stream, and publishes
-/// `AudioEvent::DeviceAttached` / `AudioEvent::DeviceFallback` / `AudioEvent::DeviceUnavailable`
-/// so the HUD status strip and menu bar icon always reflect the active input
-/// (`SPEC-01` `REQ-AUD-01`, `SPEC-07` `REQ-UI-07`).
-///
-/// `force_restart` rebuilds the `cpal` stream even when the selected device is unchanged —
-/// required after macOS sleep/wake, where CoreAudio streams can come back silent. While a
-/// privacy pause is active the stream lifecycle is owned by the pause/resume path, so only
-/// the resolved device is recorded for the upcoming resume.
-fn reconcile_microphone(
-    device_selector: &mut DeviceSelector,
-    force_restart: bool,
-    active_device_uid: &mut Option<String>,
-    active_stream: &mut Option<(LiveMicCaptureHandle, HeapCons<f32>)>,
-    bus: &EventBus,
-) {
-    let devices = list_hardware_input_devices();
-    match device_selector.reconcile(&devices) {
-        Some((dev, evt)) => {
-            if let Some(evt) = evt {
-                bus.publish(MimirEvent::Audio(evt));
-            }
-            let needs_stream = force_restart
-                || active_stream.is_none()
-                || active_device_uid.as_deref() != Some(dev.uid.as_str());
-            if !needs_stream {
-                return;
-            }
-            *active_device_uid = Some(dev.uid.clone());
-            if bus.is_privacy_paused() {
-                *active_stream = None;
-                return;
-            }
-            // Drop the previous stream first so CoreAudio fully releases the old device.
-            *active_stream = None;
-            match start_lock_free_mic_stream(Some(dev.uid.as_str()), 64_000) {
-                Ok(stream) => *active_stream = Some(stream),
-                Err(e) => {
-                    *active_device_uid = None;
-                    tracing::warn!("Failed attaching microphone {}: {e}", dev.display_name);
+/// Builds the diagnostic graph and runs the live doctor on a temporary
+/// multi-thread runtime (the doctor is a one-shot CLI command).
+fn run_doctor_command(cfg: &MimirConfig, data_dir: &Path, models_dir: &Path) -> Result<()> {
+    let store = MimirStore::open(&data_dir.join("mimir.db"))?;
+    let guard = Arc::new(SpeechGuard::new(cfg.guard.clone()));
+    let gws_transport = Arc::new(LiveGwsHttpTransport::new());
+    let obs_conn = Arc::new(ObsidianVaultConnector::new(
+        cfg.connectors.obsidian_vaults.clone(),
+        store,
+        guard.clone(),
+    ));
+    let plugins_dir = cfg
+        .connectors
+        .plugins_dir
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("plugins"));
+    let mut slmrs_conn_opt: Option<Arc<dyn ContextConnector>> = None;
+    if let Ok(descs) = load_plugin_descriptors_dir(&plugins_dir) {
+        for desc in descs {
+            if desc.plugin.transport == "cli_json" && desc.plugin.id == "slmrs" {
+                if let Ok(c) = CliStructuredConnector::from_descriptor(desc, guard.clone()) {
+                    slmrs_conn_opt = Some(Arc::new(c));
                 }
             }
         }
-        None => {
-            // Every input device vanished (e.g. USB hub unplugged): surface it once.
-            let last_uid = active_device_uid.take();
-            if last_uid.is_some() || active_stream.is_some() {
-                bus.publish(MimirEvent::Audio(AudioEvent::DeviceUnavailable {
-                    missing_uid: last_uid
-                        .or_else(|| device_selector.pinned_uid.clone())
-                        .unwrap_or_else(|| "system-default-input".to_string()),
-                }));
+    }
+    let skill_registry = Arc::new(SkillRegistry::new());
+    let _ = skill_registry.load_skills_dir(&PathBuf::from("skills"), false);
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    rt.block_on(run_live_doctor(
+        cfg,
+        models_dir,
+        &guard,
+        &gws_transport,
+        &obs_conn,
+        slmrs_conn_opt,
+        &skill_registry,
+    ))
+}
+
+/// Attaches to `mimird` over `mimir.sock`, auto-starting a fully detached
+/// daemon process when no daemon is reachable yet (ADR-009): closing this
+/// client never interrupts audio capture, and re-opening it hydrates from the
+/// daemon's live `UiSnapshot`.
+async fn attach_or_autostart_daemon(socket_path: &Path) -> Result<IpcClientBridge> {
+    // Fast path: a daemon is already serving the socket.
+    match IpcClientBridge::connect_as(
+        socket_path.to_path_buf(),
+        ClientKind::Tray,
+        BridgeConfig::default(),
+    )
+    .await
+    {
+        Ok(bridge) => {
+            tracing::info!(socket = %socket_path.display(), "attached to running mimird");
+            Ok(bridge)
+        }
+        Err(first_err) => {
+            tracing::warn!(
+                error = %format!("{first_err:#}"),
+                "no mimird answering on the socket; auto-starting a detached daemon"
+            );
+            // Auto-start: spawn mimird fully detached (fixed argv, null stdio,
+            // own process group — zero shell involvement) and retry while it
+            // binds the socket and completes the handshake.
+            let pid = spawn_mimird_detached(socket_path)?;
+            tracing::info!(pid, "spawned detached mimird; waiting for its socket");
+            let deadline =
+                tokio::time::Instant::now() + Duration::from_millis(DAEMON_AUTOSTART_TIMEOUT_MS);
+            let mut attempt = 0usize;
+            loop {
+                attempt += 1;
+                match IpcClientBridge::connect_as(
+                    socket_path.to_path_buf(),
+                    ClientKind::Tray,
+                    BridgeConfig {
+                        connect_timeout: Duration::from_secs(1),
+                        handshake_timeout: Duration::from_secs(2),
+                        backoff_initial: Duration::from_millis(50),
+                        backoff_max: Duration::from_millis(200),
+                        ..BridgeConfig::default()
+                    },
+                )
+                .await
+                {
+                    Ok(bridge) => {
+                        tracing::info!(pid, attempts = attempt, "attached to auto-started mimird");
+                        return Ok(bridge);
+                    }
+                    Err(_) if tokio::time::Instant::now() < deadline => {
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                    }
+                    Err(last_err) => {
+                        return Err(last_err).context(format!(
+                            "auto-started mimird (pid {pid}) did not serve {} within {} ms",
+                            socket_path.display(),
+                            DAEMON_AUTOSTART_TIMEOUT_MS
+                        ));
+                    }
+                }
             }
-            *active_stream = None;
         }
     }
+}
+
+/// Resolves the `mimird` daemon binary: first the sibling of this client
+/// binary (`Mimir.app/Contents/MacOS/mimird` in bundles, `target/<profile>/`
+/// in dev builds), then a `PATH` lookup.
+fn resolve_mimird_binary() -> Option<PathBuf> {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let sibling = dir.join("mimird");
+            if sibling.is_file() {
+                return Some(sibling);
+            }
+        }
+    }
+    let path_env = std::env::var_os("PATH")?;
+    std::env::split_paths(&path_env)
+        .map(|dir| dir.join("mimird"))
+        .find(|candidate| candidate.is_file())
+}
+
+/// Spawns `mimird` fully detached from this client (fixed `argv` vector with
+/// zero shell interpolation — `SPEC-00` zero-shell invariant; null stdio; own
+/// process group so terminal/process-group signals never propagate between
+/// client and daemon; never waited on), mirroring the hygiene of
+/// `mimir_platform::spawn_detached_hud_client`.
+fn spawn_mimird_detached(socket_path: &Path) -> Result<u32> {
+    let binary = resolve_mimird_binary().context(
+        "resolving the mimird daemon binary (expected next to the mimir client or on PATH)",
+    )?;
+    // Fixed argv: `[mimird, --socket, <path>]` — no shell, no interpolation.
+    let mut command = Command::new(&binary);
+    command
+        .arg("--socket")
+        .arg(socket_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // Detach into a fresh process group (the safe std wrapper around
+        // `setpgid(0, 0)`).
+        command.process_group(0);
+    }
+    let child = command
+        .spawn()
+        .with_context(|| format!("spawning detached mimird daemon {}", binary.display()))?;
+    tracing::debug!(
+        "spawned detached mimird daemon {} (pid {})",
+        binary.display(),
+        child.id()
+    );
+    Ok(child.id())
+}
+
+/// Bidirectional `IpcClientBridge` <-> local `EventBus` pump (`AC-057`):
+///
+/// - Daemon `MimirEvent` frames are re-published onto the local bus so the
+///   transport-agnostic `mimir-ui` HUD consumes them exactly like an
+///   in-process daemon. `MimirEvent::Ui` echoes of our own forwarded commands
+///   are skipped (the local bus already applied them locally).
+/// - Local `MimirEvent::Ui` commands are forwarded to the daemon over
+///   `mimir.sock` through the bridge's typed command path.
+async fn ipc_pump(bridge: IpcClientBridge, bus: EventBus) {
+    let mut remote_rx = bridge.subscribe();
+    let mut local_rx = bus.subscribe();
+    loop {
+        tokio::select! {
+            ev = remote_rx.recv() => {
+                match ev {
+                    Ok(ev) => {
+                        if !matches!(ev, MimirEvent::Ui(_)) {
+                            bus.publish(ev);
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                        tracing::warn!("IPC event stream lagged by {n} events; continuing");
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            ev = local_rx.recv() => {
+                match ev {
+                    Ok(MimirEvent::Ui(cmd)) => {
+                        bridge.send_command(cmd);
+                    }
+                    Ok(_) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                        tracing::warn!(
+                            "local command stream lagged by {n} events; continuing"
+                        );
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        }
+    }
+    tracing::info!("IPC pump stopped");
+}
+
+/// Counts skills discoverable from the bundled + configured skill directories
+/// (used by the `--headless-check` smoke output only).
+fn count_registered_skills(cfg: &MimirConfig) -> usize {
+    let registry = SkillRegistry::new();
+    let mut count = registry
+        .load_skills_dir(&PathBuf::from("skills"), false)
+        .unwrap_or(0);
+    for dir in &cfg.connectors.skills_dirs {
+        count += registry.load_skills_dir(dir, true).unwrap_or(0);
+    }
+    count
+}
+
+/// Extracts the value following `flag` in `argv` (fixed-argv parsing; no shell).
+fn flag_value(args: &[String], flag: &str) -> Option<String> {
+    args.iter()
+        .position(|a| a == flag)
+        .and_then(|i| args.get(i + 1))
+        .cloned()
 }
 
 async fn run_live_doctor(
     cfg: &MimirConfig,
-    models_dir: &std::path::Path,
+    models_dir: &Path,
     guard: &Arc<SpeechGuard>,
     gws_transport: &Arc<LiveGwsHttpTransport>,
     obs_conn: &Arc<ObsidianVaultConnector>,
@@ -847,7 +496,10 @@ async fn run_live_doctor(
 
     // 1. Audio Input Devices (`cpal` / CoreAudio)
     let mics = list_hardware_input_devices();
-    println!("[1/6] Audio Inputs (CoreAudio / cpal): {} detected", mics.len());
+    println!(
+        "[1/6] Audio Inputs (CoreAudio / cpal): {} detected",
+        mics.len()
+    );
     for m in &mics {
         let def = if m.is_default { " (default)" } else { "" };
         println!("      - {}{}", m.display_name, def);
@@ -878,7 +530,7 @@ async fn run_live_doctor(
         );
     } else {
         println!(
-            "[3/6] Local Apple Metal STT Model: NOT DOWNLOADED YET (will auto-download on `mimir` launch or via `cargo run -p mimir-app -- --download-model`)"
+            "[3/6] Local Apple Metal STT Model: NOT DOWNLOADED YET (mimird auto-downloads on first launch, or run `mimir --download-model`)"
         );
     }
 

@@ -1,0 +1,37 @@
+[package]
+name = "mimir-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Headless zero-UI mimird daemon: Stage-0..3 audio cascade, platform event stream, and 0600 Unix-socket IPC host (SPEC-00, ADR-009)."
+
+[lib]
+name = "mimir_daemon"
+path = "src/lib.rs"
+
+[[bin]]
+name = "mimird"
+path = "src/main.rs"
+
+[dependencies]
+mimir-core.workspace = true
+mimir-guard.workspace = true
+mimir-audio.workspace = true
+mimir-context.workspace = true
+mimir-brain.workspace = true
+mimir-skills.workspace = true
+mimir-connectors.workspace = true
+mimir-actions.workspace = true
+mimir-platform.workspace = true
+mimir-ipc.workspace = true
+anyhow.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+ringbuf.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+mimir-stt = { path = "../mimir-stt", features = ["whisper-metal"] }
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+mimir-stt = { path = "../mimir-stt", features = ["whisper-cpu"] }
