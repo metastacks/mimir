@@ -420,7 +420,7 @@ pub mod ane {
 pub fn default_spoken_language_gate() -> Arc<dyn SpokenLanguageGate> {
     #[cfg(target_os = "macos")]
     {
-        return Arc::new(ane::AneSpokenLanguageGate::new());
+        Arc::new(ane::AneSpokenLanguageGate::new())
     }
     #[cfg(not(target_os = "macos"))]
     {
