@@ -189,9 +189,14 @@ impl ContextConnector for ObsidianVaultConnector {
     }
 
     async fn search(&self, query: &ContextQuery) -> Result<Vec<ContextItem>> {
-        let hits = self
-            .store
-            .search_obsidian_fts(query.query_text.as_str(), query.max_results.max(1))?;
+        let store = self.store.clone();
+        let query_str = query.query_text.as_str().to_string();
+        let max_results = query.max_results.max(1);
+        let hits = tokio::task::spawn_blocking(move || {
+            store.search_obsidian_fts(&query_str, max_results)
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("obsidian FTS task failed: {e}"))??;
         let mut out = Vec::with_capacity(hits.len());
         for (idx, h) in hits.into_iter().enumerate() {
             let deep_link = format_obsidian_deep_link(&h.vault_name, &h.rel_path);
@@ -217,10 +222,21 @@ impl ContextConnector for ObsidianVaultConnector {
     }
 
     async fn fetch_detail(&self, item_id: &str, max_chars: usize) -> Result<GuardedText> {
-        let hits = self.store.search_obsidian_fts(item_id, 1)?;
-        if let Some(first) = hits.first() {
-            let content = std::fs::read_to_string(&first.full_path).unwrap_or_default();
-            let bounded: String = content.chars().take(max_chars).collect();
+        let store = self.store.clone();
+        let item_id = item_id.to_string();
+        let content_opt = tokio::task::spawn_blocking(move || -> Result<Option<String>> {
+            let hits = store.search_obsidian_fts(&item_id, 1)?;
+            if let Some(first) = hits.first() {
+                let content = std::fs::read_to_string(&first.full_path).unwrap_or_default();
+                let bounded: String = content.chars().take(max_chars).collect();
+                Ok(Some(bounded))
+            } else {
+                Ok(None)
+            }
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("obsidian detail task failed: {e}"))??;
+        if let Some(bounded) = content_opt {
             return Ok(self.guard.sanitize_outbound(&bounded));
         }
         Ok(self.guard.sanitize_outbound(""))

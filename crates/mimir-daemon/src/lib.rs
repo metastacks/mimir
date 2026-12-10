@@ -279,14 +279,18 @@ pub fn run(options: DaemonOptions) -> Result<()> {
     };
     let router = Arc::new(LlmRouter::new(fast_llm, deep_llm));
 
-    let brain = Arc::new(SlidingWindowBrain::new(
-        cfg.brain.clone(),
-        router,
-        skill_runner,
-        connectors,
-        guard.clone(),
-        bus.clone(),
-    ));
+    let brain = Arc::new(
+        SlidingWindowBrain::new(
+            cfg.brain.clone(),
+            router,
+            skill_runner,
+            connectors,
+            guard.clone(),
+            bus.clone(),
+        )
+        .with_store(store.clone())
+        .with_background_prefetch(true),
+    );
 
     // Register lazy Apple Metal Whisper model if cached (0 MB Metal VRAM & 0% GPU while idle;
     // loads on first speech in ~80 ms and unloads automatically after idle timeout).
@@ -417,9 +421,43 @@ pub fn run(options: DaemonOptions) -> Result<()> {
             let _ = meet_server.serve_localhost(ws_port).await;
         });
 
-        // Coordinator event subscriber
+        // Dedicated ordered Brain ingestion worker so LLM calls and context
+        // prefetch never block the coordinator fast lane (`AudioFrameChunk`
+        // streaming partials and `UiCommand`s).
+        struct BrainIngestJob {
+            utterance_id: UtteranceId,
+            text: mimir_core::GuardedText,
+            quarantined_secret: bool,
+            classification: mimir_core::AddressingClass,
+            conf_pct: u8,
+            ctx_snap: mimir_core::SituationalContext,
+            catalog: Vec<mimir_core::SkillSummary>,
+            now_ms: i64,
+        }
+        let (brain_tx, mut brain_rx) = tokio::sync::mpsc::channel::<BrainIngestJob>(64);
+        let brain_worker = brain.clone();
+        tokio::spawn(async move {
+            while let Some(job) = brain_rx.recv().await {
+                let _ = brain_worker
+                    .ingest_utterance(
+                        job.utterance_id,
+                        job.text,
+                        job.quarantined_secret,
+                        job.classification,
+                        job.conf_pct,
+                        &job.ctx_snap,
+                        &job.catalog,
+                        job.now_ms,
+                    )
+                    .await;
+            }
+        });
+
+        // Coordinator event subscriber (fast lane: audio partials, addressing
+        // classification, and UI commands stay sub-millisecond even while
+        // brain/LLM/connector searches run).
         let mut rx = bus.subscribe();
-        let brain_loop = brain.clone();
+        let brain_direct = brain.clone();
         let ctx_loop = context_engine.clone();
         let skills_loop = skill_registry.clone();
         let gate_loop = policy_gate.clone();
@@ -462,18 +500,18 @@ pub fn run(options: DaemonOptions) -> Result<()> {
                         let dec = ctx_loop.classify_utterance(&utterance_id, &text, &catalog);
                         let conf_pct = (dec.score * 100.0).round() as u8;
                         let ctx_snap = ctx_loop.snapshot();
-                        let _ = brain_loop
-                            .ingest_utterance(
-                                utterance_id,
-                                text,
-                                quarantined_secret,
-                                dec.classification,
-                                conf_pct,
-                                &ctx_snap,
-                                &catalog,
-                                now,
-                            )
-                            .await;
+                        if let Err(err) = brain_tx.try_send(BrainIngestJob {
+                            utterance_id,
+                            text,
+                            quarantined_secret,
+                            classification: dec.classification,
+                            conf_pct,
+                            ctx_snap,
+                            catalog,
+                            now_ms: now,
+                        }) {
+                            tracing::warn!("Brain ingest queue saturated ({err}); dropping oldest turn");
+                        }
                     }
                     MimirEvent::Ui(cmd) => match cmd {
                         UiCommand::QuitApp => {
@@ -530,9 +568,12 @@ pub fn run(options: DaemonOptions) -> Result<()> {
                         UiCommand::SubmitTextPrompt { raw_text } => {
                             let safe = guard_loop.sanitize_outbound(&raw_text);
                             let ctx_snap = ctx_loop.snapshot();
-                            let _ = brain_loop
-                                .handle_direct_request(None, &safe, 100, &ctx_snap, now)
-                                .await;
+                            let brain_req = brain_direct.clone();
+                            tokio::spawn(async move {
+                                let _ = brain_req
+                                    .handle_direct_request(None, &safe, 100, &ctx_snap, now)
+                                    .await;
+                            });
                         }
                         UiCommand::ResolveUserPrompt {
                             prompt_id,
@@ -649,6 +690,26 @@ pub fn run(options: DaemonOptions) -> Result<()> {
         // while the cascade sleeps (`SPEC-00` §5.2), with live microphone
         // switching plus macOS sleep/wake and USB mic hot-plug recovery
         // (`SPEC-07`, `REQ-UI-07`).
+        // Dedicated STT finalizer worker: decouples Metal Whisper inference
+        // and SQLite utterance writes from the real-time `cpal` audio capture
+        // loop so the lock-free mic ring buffer never overflows during STT.
+        let (stt_seg_tx, mut stt_seg_rx) =
+            tokio::sync::mpsc::channel::<mimir_audio::CompletedSegment>(32);
+        let stt_finalizer = stt.clone();
+        tokio::spawn(async move {
+            while let Some(seg) = stt_seg_rx.recv().await {
+                let _ = stt_finalizer
+                    .on_speech_ended(
+                        &seg.utterance_id,
+                        &seg.pcm_16k,
+                        seg.started_at_ms,
+                        seg.ended_at_ms,
+                        seg.audio_path,
+                    )
+                    .await;
+            }
+        });
+
         let mut pipeline = SpeechSegmentPipeline::new(
             cfg.audio.clone(),
             Some(data_dir.join("audio")),
@@ -773,15 +834,11 @@ pub fn run(options: DaemonOptions) -> Result<()> {
                                 pipeline.push_samples(&pcm_16k_buf, now)
                             {
                                 for seg in completed {
-                                    let _ = stt
-                                        .on_speech_ended(
-                                            &seg.utterance_id,
-                                            &seg.pcm_16k,
-                                            seg.started_at_ms,
-                                            seg.ended_at_ms,
-                                            seg.audio_path,
-                                        )
-                                        .await;
+                                    if let Err(err) = stt_seg_tx.try_send(seg) {
+                                        tracing::warn!(
+                                            "STT finalizer queue saturated ({err}); dropping segment"
+                                        );
+                                    }
                                 }
                             }
                         }

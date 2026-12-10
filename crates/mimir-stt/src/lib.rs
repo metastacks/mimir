@@ -557,8 +557,8 @@ pub mod whisper_local {
     ///   after `idle_timeout_ms` of silence.
     pub struct WhisperLocalSttEngine {
         model_path: PathBuf,
-        engine: Mutex<Option<WhisperEngine>>,
-        last_used_ms: AtomicI64,
+        engine: Arc<Mutex<Option<WhisperEngine>>>,
+        last_used_ms: Arc<AtomicI64>,
     }
 
     impl WhisperLocalSttEngine {
@@ -569,8 +569,8 @@ pub mod whisper_local {
             }
             Ok(Self {
                 model_path: model_path.to_path_buf(),
-                engine: Mutex::new(None),
-                last_used_ms: AtomicI64::new(0),
+                engine: Arc::new(Mutex::new(None)),
+                last_used_ms: Arc::new(AtomicI64::new(0)),
             })
         }
 
@@ -637,30 +637,40 @@ pub mod whisper_local {
                 })
                 .map(|idx| (idx * 512).saturating_sub(5_600))
                 .unwrap_or(0);
-            let trimmed = &full_pcm_16k[first_voiced..];
-
+            let trimmed = full_pcm_16k[first_voiced..].to_vec();
             let prompt = (!hint_vocab.is_empty()).then(|| hint_vocab.join(", "));
-            let params = WhisperInferenceParams {
-                language: Some("en".to_string()),
-                initial_prompt: prompt,
-                ..Default::default()
-            };
-            let mut guard = self.engine.lock().expect("whisper mutex");
-            if guard.is_none() {
-                tracing::info!(
-                    "Lazy-loading Apple Metal Whisper STT model on speech: {}",
-                    self.model_path.display()
-                );
-                *guard = Some(Self::load_inner(&self.model_path)?);
-            }
-            let engine = guard.as_mut().expect("whisper engine initialized");
-            let res = engine
-                .transcribe_with(trimmed, &params)
-                .map_err(|e| anyhow::anyhow!("Whisper finalize error: {e}"))?;
-            self.last_used_ms.store(unix_ms_now(), Ordering::Relaxed);
+            let engine_arc = self.engine.clone();
+            let model_path = self.model_path.clone();
+            let last_used = self.last_used_ms.clone();
+
+            // Offload synchronous C++ Metal inference (and lazy model load) onto
+            // Tokio's blocking pool so async event/IPC/search tasks never stall.
+            let text = tokio::task::spawn_blocking(move || -> Result<String> {
+                let params = WhisperInferenceParams {
+                    language: Some("en".to_string()),
+                    initial_prompt: prompt,
+                    ..Default::default()
+                };
+                let mut guard = engine_arc.lock().expect("whisper mutex");
+                if guard.is_none() {
+                    tracing::info!(
+                        "Lazy-loading Apple Metal Whisper STT model on speech: {}",
+                        model_path.display()
+                    );
+                    *guard = Some(Self::load_inner(&model_path)?);
+                }
+                let engine = guard.as_mut().expect("whisper engine initialized");
+                let res = engine
+                    .transcribe_with(&trimmed, &params)
+                    .map_err(|e| anyhow::anyhow!("Whisper finalize error: {e}"))?;
+                last_used.store(unix_ms_now(), Ordering::Relaxed);
+                Ok(res.text.trim().to_string())
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("Whisper blocking worker failed: {e}"))??;
 
             Ok(RawSttOutput {
-                text: res.text.trim().to_string(),
+                text,
                 language: "en".to_string(),
                 words: Vec::new(),
                 inference_ms: t0.elapsed().as_millis() as u32,
