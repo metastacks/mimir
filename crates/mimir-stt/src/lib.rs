@@ -199,6 +199,18 @@ impl SttCoordinator {
         // noise-hallucination role of the v1.0 filter).
         let gate = self.language_gate.read().expect("stt lock poisoned").clone();
         if gate.classify(full_pcm_16k) == SpokenLanguageDecision::NonSpeech {
+            let feat = spoken_language_gate::analyze(full_pcm_16k);
+            tracing::debug!(
+                utterance_id = %utterance_id,
+                gate = gate.id(),
+                duration_ms,
+                centroid_hz = feat.spectral_centroid_hz,
+                dynamics_db = feat.envelope_dynamic_range_db,
+                harmonicity = feat.mean_harmonicity,
+                voiced_fraction = feat.voiced_fraction,
+                syllabic_mod = feat.syllabic_modulation,
+                "Stage-2 spoken-language gate discarded segment as NonSpeech"
+            );
             let evt = TranscriptEvent::Discarded {
                 utterance_id: utterance_id.clone(),
                 reason: DiscardReason::HallucinationFiltered,
