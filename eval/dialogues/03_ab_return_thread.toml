@@ -1,0 +1,53 @@
+id = "03_ab_return_thread"
+description = "A->B->A thread: Kubernetes upgrade planning interrupted by a multi-turn Redis incident before returning to Kubernetes."
+
+[[turns]]
+ts_ms = 0
+text = "We are planning the Kubernetes 1.32 control plane upgrade across our staging clusters this month."
+expected_theme = "Kubernetes cluster upgrade planning"
+expected_theme_keywords = ["Kubernetes", "upgrade", "control plane", "cluster"]
+expected_short_keywords = ["Kubernetes", "upgrade"]
+
+[[turns]]
+ts_ms = 10000
+text = "Before upgrading Kubernetes nodes, let's verify all PodDisruptionBudgets and etcd snapshot backups."
+expected_theme = "Kubernetes cluster upgrade planning"
+expected_theme_keywords = ["Kubernetes", "upgrade", "etcd", "PodDisruptionBudgets"]
+expected_short_keywords = ["PodDisruptionBudgets", "etcd"]
+
+[[turns]]
+ts_ms = 85000
+text = "Hold everything, PagerDuty just fired a critical alert: the production Redis cache is hitting OOM kills."
+expected_theme = "Production Redis OOM incident"
+expected_theme_keywords = ["Redis", "OOM", "PagerDuty", "incident", "outage", "cache"]
+expected_short_keywords = ["PagerDuty", "Redis", "OOM"]
+theme_shift_here = true
+
+[[turns]]
+ts_ms = 95000
+text = "Redis memory jumped to ninety-nine percent right after the billing service deployed unbounded session keys."
+expected_theme = "Production Redis OOM incident"
+expected_theme_keywords = ["Redis", "memory", "billing", "OOM", "incident"]
+expected_short_keywords = ["Redis", "billing", "session"]
+
+[[turns]]
+ts_ms = 105000
+text = "Let's roll back the billing deployment and flush expired Redis session keys to stop the incident."
+expected_theme = "Production Redis OOM incident"
+expected_theme_keywords = ["Redis", "billing", "rollback", "incident"]
+expected_short_keywords = ["roll back", "Redis", "billing"]
+
+[[turns]]
+ts_ms = 185000
+text = "Great, Redis is green again. Returning to our Kubernetes 1.32 upgrade checklist for staging."
+expected_theme = "Kubernetes cluster upgrade planning"
+expected_theme_keywords = ["Kubernetes", "upgrade", "staging", "checklist"]
+expected_short_keywords = ["Kubernetes", "staging", "checklist"]
+theme_shift_here = true
+
+[[turns]]
+ts_ms = 195000
+text = "Once staging Kubernetes workers drain cleanly, we will schedule the production Kubernetes upgrade window."
+expected_theme = "Kubernetes cluster upgrade planning"
+expected_theme_keywords = ["Kubernetes", "upgrade", "workers", "production"]
+expected_short_keywords = ["Kubernetes", "workers", "upgrade"]

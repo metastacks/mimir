@@ -191,5 +191,5 @@ specs:
     phase: "v1.1"
     depends_on: ["SPEC-00", "SPEC-01", "SPEC-02", "SPEC-03", "SPEC-04", "SPEC-09", "SPEC-11"]
     crates: ["mimir-eval"]
-    requirements: ["REQ-EVL-01", "REQ-EVL-02", "REQ-EVL-03", "REQ-EVL-04"]
+    requirements: ["REQ-EVL-01", "REQ-EVL-02", "REQ-EVL-03", "REQ-EVL-04", "REQ-EVL-05"]
     acceptance_criteria: ["AC-050", "AC-051"]

@@ -61,6 +61,18 @@ pub struct StoredEpisode {
     pub entities: Vec<String>,
 }
 
+/// A persisted finalized utterance read back from `mimir.db` (already sanitized
+/// through `SpeechGuard` at write time, `REQ-GRD-01`).
+#[derive(Clone, Debug)]
+pub struct StoredUtterance {
+    pub utterance_id: String,
+    pub started_at_ms: i64,
+    pub ended_at_ms: i64,
+    pub guarded_text: String,
+    pub engine_id: String,
+    pub addressing_class: Option<String>,
+}
+
 impl MimirStore {
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(parent) = path.parent() {
@@ -484,6 +496,38 @@ impl MimirStore {
         for row in rows {
             out.push(row?);
         }
+        Ok(out)
+    }
+
+    /// Returns up to `limit` most recent persisted utterances in chronological
+    /// (oldest-to-newest) order so replay and eval export preserve conversation
+    /// flow. Stored text was already sanitized via `GuardedText` at insert time.
+    pub fn recent_utterances(&self, limit: usize) -> Result<Vec<StoredUtterance>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT utterance_id, started_at_ms, ended_at_ms, guarded_text, engine_id, addressing_class
+             FROM utterances
+             ORDER BY started_at_ms DESC, rowid DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |r| {
+            Ok(StoredUtterance {
+                utterance_id: r.get(0)?,
+                started_at_ms: r.get(1)?,
+                ended_at_ms: r.get(2)?,
+                guarded_text: r.get(3)?,
+                engine_id: r.get(4)?,
+                addressing_class: r.get(5)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        out.reverse();
         Ok(out)
     }
 }

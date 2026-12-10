@@ -187,6 +187,7 @@ pub struct BrainConfig {
     pub gemini_deep_model: String,
     pub ollama_endpoint: String,
     pub ollama_model: String,
+    pub ollama_embedding_model: String,
     pub batch_quiet_window_ms: u64,
     pub batch_word_threshold: usize,
     pub batch_max_staleness_ms: u64,
@@ -199,6 +200,9 @@ pub struct BrainConfig {
     pub prefetch_cooldown_secs: u64,
     pub long_term_theme_min_dwell_secs: u64,
     pub long_term_theme_confirmations: u32,
+    /// Cosine-similarity floor (`0.20..=0.85`, default `0.52`) below which an
+    /// embedded utterance signals semantic drift away from the anchored long-term theme.
+    pub embedding_drift_threshold_pct: u32,
 }
 
 /// Live-adjustable sliding context window, episode carry-over, batching, block
@@ -234,6 +238,9 @@ pub struct RuntimeBrainTuning {
     pub long_term_theme_min_dwell_secs: u64,
     /// Consecutive divergent batches required to promote a new long-term theme (`1..=6`, default `2`).
     pub long_term_theme_confirmations: u32,
+    /// Cosine-similarity threshold in percent (`20..=85`, default `52` = `0.52`)
+    /// below which System-1 embeddings flag semantic drift from the long-term theme.
+    pub embedding_drift_threshold_pct: u32,
 }
 
 impl Default for RuntimeBrainTuning {
@@ -251,6 +258,7 @@ impl Default for RuntimeBrainTuning {
             prefetch_cooldown_secs: 300,
             long_term_theme_min_dwell_secs: 60,
             long_term_theme_confirmations: 2,
+            embedding_drift_threshold_pct: 52,
         }
     }
 }
@@ -272,6 +280,7 @@ impl RuntimeBrainTuning {
             prefetch_cooldown_secs: 60,
             long_term_theme_min_dwell_secs: 20,
             long_term_theme_confirmations: 1,
+            embedding_drift_threshold_pct: 58,
         }
     }
 
@@ -290,6 +299,7 @@ impl RuntimeBrainTuning {
             prefetch_cooldown_secs: 45,
             long_term_theme_min_dwell_secs: 30,
             long_term_theme_confirmations: 1,
+            embedding_drift_threshold_pct: 55,
         }
     }
 
@@ -308,6 +318,7 @@ impl RuntimeBrainTuning {
             prefetch_cooldown_secs: 300,
             long_term_theme_min_dwell_secs: 120,
             long_term_theme_confirmations: 3,
+            embedding_drift_threshold_pct: 46,
         }
     }
 
@@ -328,7 +339,13 @@ impl RuntimeBrainTuning {
             prefetch_cooldown_secs: self.prefetch_cooldown_secs.clamp(5, 600),
             long_term_theme_min_dwell_secs: self.long_term_theme_min_dwell_secs.clamp(0, 600),
             long_term_theme_confirmations: self.long_term_theme_confirmations.clamp(1, 6),
+            embedding_drift_threshold_pct: self.embedding_drift_threshold_pct.clamp(20, 85),
         }
+    }
+
+    /// Returns the embedding cosine-similarity drift threshold as `f32` (`0.20..=0.85`).
+    pub fn embedding_drift_threshold(&self) -> f32 {
+        (self.embedding_drift_threshold_pct.clamp(20, 85) as f32) / 100.0
     }
 }
 
@@ -420,7 +437,8 @@ impl Default for BrainConfig {
             gemini_fast_model: "gemini-2.5-flash".to_string(),
             gemini_deep_model: "gemini-2.5-pro".to_string(),
             ollama_endpoint: "http://127.0.0.1:11434".to_string(),
-            ollama_model: "qwen2.5:3b".to_string(),
+            ollama_model: "llama3.2:3b".to_string(),
+            ollama_embedding_model: "qwen3-embedding:0.6b".to_string(),
             batch_quiet_window_ms: 4_000,
             batch_word_threshold: 50,
             batch_max_staleness_ms: 15_000,
@@ -433,6 +451,7 @@ impl Default for BrainConfig {
             prefetch_cooldown_secs: 300,
             long_term_theme_min_dwell_secs: 60,
             long_term_theme_confirmations: 2,
+            embedding_drift_threshold_pct: 52,
         }
     }
 }
@@ -565,6 +584,7 @@ impl MimirConfig {
             prefetch_cooldown_secs: self.brain.prefetch_cooldown_secs,
             long_term_theme_min_dwell_secs: self.brain.long_term_theme_min_dwell_secs,
             long_term_theme_confirmations: self.brain.long_term_theme_confirmations,
+            embedding_drift_threshold_pct: self.brain.embedding_drift_threshold_pct,
         }
         .sanitized()
     }
@@ -584,5 +604,6 @@ impl MimirConfig {
         self.brain.prefetch_cooldown_secs = clean.prefetch_cooldown_secs;
         self.brain.long_term_theme_min_dwell_secs = clean.long_term_theme_min_dwell_secs;
         self.brain.long_term_theme_confirmations = clean.long_term_theme_confirmations;
+        self.brain.embedding_drift_threshold_pct = clean.embedding_drift_threshold_pct;
     }
 }

@@ -47,6 +47,7 @@ pub struct WarmWindowState {
 pub struct LlmRouter {
     fast: Arc<dyn LlmProvider>,
     deep: Arc<dyn LlmProvider>,
+    secondary_fallback: Option<Arc<dyn LlmProvider>>,
     fallback: Arc<dyn LlmProvider>,
     pub fast_calls: AtomicU64,
     pub deep_calls: AtomicU64,
@@ -70,6 +71,27 @@ impl LlmRouter {
         Self {
             fast,
             deep,
+            secondary_fallback: None,
+            fallback,
+            fast_calls: AtomicU64::new(0),
+            deep_calls: AtomicU64::new(0),
+            fallback_calls: AtomicU64::new(0),
+        }
+    }
+
+    /// 3-tier failover constructor: primary (`fast`/`deep`) -> optional
+    /// `secondary_fallback` (e.g. local Ollama SLM when cloud key is absent in
+    /// macOS LaunchServices) -> final deterministic `fallback`.
+    pub fn with_fallbacks(
+        fast: Arc<dyn LlmProvider>,
+        deep: Arc<dyn LlmProvider>,
+        secondary_fallback: Option<Arc<dyn LlmProvider>>,
+        fallback: Arc<dyn LlmProvider>,
+    ) -> Self {
+        Self {
+            fast,
+            deep,
+            secondary_fallback,
             fallback,
             fast_calls: AtomicU64::new(0),
             deep_calls: AtomicU64::new(0),
@@ -96,6 +118,13 @@ impl LlmRouter {
         if primary.is_available() {
             if let Ok(resp) = primary.complete(req).await {
                 return Ok(resp);
+            }
+        }
+        if let Some(ref secondary) = self.secondary_fallback {
+            if secondary.is_available() {
+                if let Ok(resp) = secondary.complete(req).await {
+                    return Ok(resp);
+                }
             }
         }
         self.fallback_calls.fetch_add(1, Ordering::Relaxed);
@@ -151,6 +180,20 @@ impl GeminiLlmProvider {
             .ok()
             .and_then(|e| e.get_password().ok())
             .filter(|k| !k.trim().is_empty())
+    }
+
+    /// Persists a Gemini API key in the OS Keychain so macOS LaunchServices GUI
+    /// launches (`Mimir.app`) can access Gemini without relying on shell env vars.
+    pub fn store_api_key_in_keychain(api_key: &str) -> Result<()> {
+        let trimmed = api_key.trim();
+        anyhow::ensure!(!trimmed.is_empty(), "Gemini API key cannot be empty");
+        let user = std::env::var("USER").unwrap_or_else(|_| "default".to_string());
+        let entry = keyring::Entry::new("mimir", &format!("gemini_api_key:{user}"))
+            .context("opening OS Keychain entry for mimir")?;
+        entry
+            .set_password(trimmed)
+            .context("saving Gemini API key into OS Keychain")?;
+        Ok(())
     }
 }
 
@@ -227,15 +270,50 @@ pub struct OllamaLlmProvider {
     endpoint: String,
     model: String,
     client: reqwest::Client,
+    json_schema: Option<serde_json::Value>,
 }
 
 impl OllamaLlmProvider {
     pub fn new(endpoint: impl Into<String>, model: impl Into<String>) -> Self {
+        let client = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_millis(1_500))
+            .timeout(std::time::Duration::from_secs(15))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
         Self {
             endpoint: endpoint.into().trim_end_matches('/').to_string(),
             model: model.into(),
-            client: reqwest::Client::new(),
+            client,
+            json_schema: None,
         }
+    }
+
+    /// Enables Ollama grammar-constrained JSON Schema decoding (`format: <schema>`)
+    /// for 100% valid structured output on 3B–4B local SLMs.
+    pub fn with_json_schema(mut self, schema: serde_json::Value) -> Self {
+        self.json_schema = Some(schema);
+        self
+    }
+
+    /// Standard JSON Schema for Mimir's dual-horizon ambient conversation state pass.
+    pub fn ambient_state_json_schema() -> serde_json::Value {
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "unchanged": { "type": "boolean" },
+                "short_term_topic": { "type": "string" },
+                "long_term_theme": { "type": "string" },
+                "intent": {
+                    "type": "string",
+                    "enum": ["debugging", "planning", "brainstorming", "deciding", "status_update", "question", "casual_aside"]
+                },
+                "key_insight": { "type": "string" },
+                "entities": { "type": "array", "items": { "type": "string" } },
+                "open_loops": { "type": "array", "items": { "type": "string" } },
+                "running_summary": { "type": "string" }
+            },
+            "required": ["unchanged", "short_term_topic", "long_term_theme", "intent", "key_insight", "entities", "open_loops", "running_summary"]
+        })
     }
 }
 
@@ -256,17 +334,22 @@ impl LlmProvider for OllamaLlmProvider {
         let mut body = serde_json::json!({
             "model": self.model,
             "stream": false,
+            "keep_alive": "10m",
             "messages": [
                 { "role": "system", "content": req.system_prompt },
                 { "role": "user", "content": req.user_prompt.as_str() },
             ],
             "options": {
+                "num_ctx": 2048,
                 "num_predict": req.max_output_tokens,
-                "temperature": 0.2,
+                "temperature": 0.15,
             },
         });
         if req.expect_json {
-            body["format"] = serde_json::json!("json");
+            body["format"] = match &self.json_schema {
+                Some(schema) => schema.clone(),
+                None => serde_json::json!("json"),
+            };
         }
 
         let resp = self
@@ -290,6 +373,120 @@ impl LlmProvider for OllamaLlmProvider {
             output_tokens: val["eval_count"].as_u64().unwrap_or(0) as u32,
         })
     }
+}
+
+/// Pluggable dense text embedding provider for System-1 semantic drift scoring
+/// (DMF / Embedding-TextTiling dual-process architecture, `SPEC-04`).
+#[async_trait]
+pub trait EmbeddingProvider: Send + Sync {
+    fn id(&self) -> &str;
+    async fn embed(&self, text: &str) -> Result<Vec<f32>>;
+}
+
+/// Local Ollama `/api/embed` client (e.g. `qwen3-embedding:0.6b` or `nomic-embed-text`)
+/// with tight timeouts so System-1 drift scoring degrades gracefully when offline.
+pub struct OllamaEmbeddingProvider {
+    endpoint: String,
+    model: String,
+    client: reqwest::Client,
+}
+
+impl OllamaEmbeddingProvider {
+    pub fn new(endpoint: impl Into<String>, model: impl Into<String>) -> Self {
+        let client = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_millis(800))
+            .timeout(std::time::Duration::from_millis(4_000))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Self {
+            endpoint: endpoint.into().trim_end_matches('/').to_string(),
+            model: model.into(),
+            client,
+        }
+    }
+}
+
+#[async_trait]
+impl EmbeddingProvider for OllamaEmbeddingProvider {
+    fn id(&self) -> &str {
+        &self.model
+    }
+
+    async fn embed(&self, text: &str) -> Result<Vec<f32>> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let url = format!("{}/api/embed", self.endpoint);
+        let body = serde_json::json!({
+            "model": self.model,
+            "input": trimmed,
+            "keep_alive": "10m",
+            "options": {
+                "num_ctx": 512,
+            },
+        });
+        let resp = self
+            .client
+            .post(&url)
+            .json(&body)
+            .send()
+            .await?
+            .error_for_status()
+            .with_context(|| format!("Ollama embed request to {url} failed"))?;
+        let val: serde_json::Value = resp.json().await?;
+        let arr = val["embeddings"][0]
+            .as_array()
+            .or_else(|| val["embedding"].as_array())
+            .context("Ollama embed response missing embeddings[0]")?;
+        let mut out = Vec::with_capacity(arr.len());
+        for v in arr {
+            if let Some(f) = v.as_f64() {
+                out.push(f as f32);
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Computes cosine similarity between two dense embedding vectors (`-1.0..=1.0`).
+pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
+    if a.is_empty() || a.len() != b.len() {
+        return 0.0;
+    }
+    let mut dot = 0.0f64;
+    let mut na = 0.0f64;
+    let mut nb = 0.0f64;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        dot += f64::from(x) * f64::from(y);
+        na += f64::from(x) * f64::from(x);
+        nb += f64::from(y) * f64::from(y);
+    }
+    let denom = (na.sqrt() * nb.sqrt()).max(1e-9);
+    (dot / denom).clamp(-1.0, 1.0) as f32
+}
+
+/// Blends an existing centroid with a new vector via EMA (`(1 - alpha) * old + alpha * new`)
+/// and L2-normalizes the result.
+fn blend_centroid(old: &[f32], new_vec: &[f32], alpha: f32) -> Vec<f32> {
+    if old.len() != new_vec.len() || old.is_empty() {
+        return normalize_vec(new_vec);
+    }
+    let keep = 1.0 - alpha;
+    let mixed: Vec<f32> = old
+        .iter()
+        .zip(new_vec.iter())
+        .map(|(&o, &n)| keep * o + alpha * n)
+        .collect();
+    normalize_vec(&mixed)
+}
+
+fn normalize_vec(v: &[f32]) -> Vec<f32> {
+    let norm = v.iter().map(|&x| f64::from(x) * f64::from(x)).sum::<f64>().sqrt();
+    if norm < 1e-9 {
+        return v.to_vec();
+    }
+    v.iter().map(|&x| (f64::from(x) / norm) as f32).collect()
 }
 
 /// Offline / zero-key deterministic local synthesizer & fallback (`SPEC-04` §5).
@@ -316,7 +513,11 @@ impl LlmProvider for LocalHeuristicLlmProvider {
                 .lines()
                 .filter(|l| l.starts_with("[UTT]"))
                 .map(|l| {
-                    let body = l.trim_start_matches("[UTT]").trim();
+                    let body = l
+                        .trim_start_matches("[UTT]")
+                        .trim_start()
+                        .trim_start_matches("[LATEST]")
+                        .trim();
                     body.split_once(": ").map(|(_, rest)| rest).unwrap_or(body)
                 })
                 .collect();
@@ -416,6 +617,12 @@ struct AmbientPassOutput {
     /// Overarching long-term conversation theme across the sliding window & episodes.
     #[serde(default)]
     long_term_theme: String,
+    /// Structured conversation intent (`debugging`, `planning`, `deciding`, `brainstorming`, `question`, `casual_aside`).
+    #[serde(default)]
+    intent: String,
+    /// One-sentence abstracted takeaway of what changed, was decided, or is blocked.
+    #[serde(default)]
+    key_insight: String,
     #[serde(default)]
     entities: Vec<String>,
     #[serde(default)]
@@ -451,6 +658,8 @@ struct BrainMutableState {
     /// Decaying entity salience (`lower_key -> (display_label, weight)`) driving
     /// long-term theme anchor resolution across multi-utterance windows.
     entity_salience: HashMap<String, (String, f32)>,
+    /// System-1 EMA embedding centroid of the currently anchored long-term theme.
+    theme_centroid: Option<Vec<f32>>,
     pending_utterance_ids: Vec<UtteranceId>,
     pending_words: usize,
     first_buffered_at_ms: Option<i64>,
@@ -479,6 +688,7 @@ pub struct SlidingWindowBrain {
     guard: Arc<SpeechGuard>,
     bus: EventBus,
     store: Option<MimirStore>,
+    embedder: Option<Arc<dyn EmbeddingProvider>>,
     background_prefetch: bool,
     prefetch_slots: Arc<tokio::sync::Semaphore>,
     state: Mutex<BrainMutableState>,
@@ -506,6 +716,7 @@ impl SlidingWindowBrain {
             prefetch_cooldown_secs: cfg.prefetch_cooldown_secs,
             long_term_theme_min_dwell_secs: cfg.long_term_theme_min_dwell_secs,
             long_term_theme_confirmations: cfg.long_term_theme_confirmations,
+            embedding_drift_threshold_pct: cfg.embedding_drift_threshold_pct,
         }
         .sanitized();
         Self {
@@ -515,6 +726,7 @@ impl SlidingWindowBrain {
             guard,
             bus,
             store: None,
+            embedder: None,
             background_prefetch: false,
             prefetch_slots: Arc::new(tokio::sync::Semaphore::new(
                 MAX_CONCURRENT_BACKGROUND_PREFETCHES,
@@ -526,6 +738,7 @@ impl SlidingWindowBrain {
                 adhd_reel: AdhdContextReel::default(),
                 conversation_state: ConversationState::default(),
                 entity_salience: HashMap::new(),
+                theme_centroid: None,
                 pending_utterance_ids: Vec::new(),
                 pending_words: 0,
                 first_buffered_at_ms: None,
@@ -543,6 +756,14 @@ impl SlidingWindowBrain {
     /// rolling compacted episodes (`SPEC-04` §4, `REQ-BRN-06`).
     pub fn with_store(mut self, store: MimirStore) -> Self {
         self.store = Some(store);
+        self
+    }
+
+    /// Attaches a System-1 [`EmbeddingProvider`] (e.g. local Ollama
+    /// `qwen3-embedding:0.6b`) to compute semantic cosine drift between incoming
+    /// speech and the anchored long-term theme centroid.
+    pub fn with_embedder(mut self, embedder: Arc<dyn EmbeddingProvider>) -> Self {
+        self.embedder = Some(embedder);
         self
     }
 
@@ -633,6 +854,7 @@ impl SlidingWindowBrain {
             st.warm_window = WarmWindowState::default();
             st.conversation_state = ConversationState::default();
             st.entity_salience.clear();
+            st.theme_centroid = None;
             st.recent_episode_summaries.clear();
             st.pending_utterance_ids.clear();
             st.pending_words = 0;
@@ -645,7 +867,7 @@ impl SlidingWindowBrain {
         };
         self.bus
             .publish(MimirEvent::Brain(BrainEvent::ConversationStateUpdated(
-                cleared_state,
+                Box::new(cleared_state),
             )));
         self.bus
             .publish(MimirEvent::Brain(BrainEvent::InterpretationNote {
@@ -781,7 +1003,7 @@ impl SlidingWindowBrain {
         now_ms: i64,
         force_reel_update: bool,
     ) -> Result<()> {
-        let (batch_ids, prompt_str, token_est) = {
+        let (batch_ids, prompt_str, latest_batch_text, token_est) = {
             let mut st = self.state.lock().expect("brain lock");
             if st.pending_utterance_ids.is_empty() && !force_reel_update {
                 return Ok(());
@@ -790,12 +1012,36 @@ impl SlidingWindowBrain {
             st.pending_words = 0;
             st.first_buffered_at_ms = None;
 
+            let latest_text: String = st
+                .hot_window
+                .iter()
+                .filter(|u| ids.contains(&u.utterance_id))
+                .map(|u| u.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            let fallback_latest = if latest_text.is_empty() {
+                st.hot_window
+                    .back()
+                    .map(|u| u.text.as_str().to_string())
+                    .unwrap_or_default()
+            } else {
+                latest_text
+            };
+
             let prompt = build_bounded_ambient_prompt(&st, ctx, skills, st.tuning.max_context_tokens);
             let est = (prompt.len() / 4).max(1);
             st.last_prompt_token_estimate = est;
-            (ids, prompt, est)
+            (ids, prompt, fallback_latest, est)
         };
         let _ = token_est;
+
+        // System-1 semantic embedding pass (optional, non-fatal if Ollama is offline).
+        let latest_embedding: Option<Vec<f32>> = match &self.embedder {
+            Some(embedder) if !latest_batch_text.trim().is_empty() => {
+                embedder.embed(&latest_batch_text).await.ok().filter(|v| !v.is_empty())
+            }
+            _ => None,
+        };
 
         if !batch_ids.is_empty() {
             self.bus
@@ -807,19 +1053,22 @@ impl SlidingWindowBrain {
         let guarded_prompt = self.guard.sanitize_outbound(&prompt_str);
         let req = LlmRequest {
             tier: LlmTier::FastAmbient,
-            system_prompt: "Return JSON: {\"unchanged\":bool,\"topic\":\"<=14 words\",\"short_term_topic\":\"<=12 words immediate focus\",\"long_term_theme\":\"<=12 words overarching conversation theme (keep prior theme if still on same arc)\",\"entities\":[],\"open_loops\":[\"<=12 words\"],\"running_summary\":\"<=24 words running summary of the latest statement\"}".to_string(),
+            system_prompt: "You are Mimir's live dual-horizon conversation state tracker. SYNTHESIZE meaning concisely — DO NOT echo or copy raw transcript wording verbatim. Resolve pronouns ('it','that','they') using earlier [UTT] lines. Return ONLY valid JSON: {\"unchanged\":false,\"short_term_topic\":\"4-10 word synthesized focus of [UTT][LATEST] RIGHT NOW (always update when [UTT][LATEST] introduces a new sub-task, detail, or aside)\",\"long_term_theme\":\"3-8 word overarching session theme (keep [CONV_STATE] long_term_theme during brief 1-turn asides; propose a new theme only when multiple recent turns move to a new domain)\",\"intent\":\"debugging|planning|brainstorming|deciding|status_update|question|casual_aside\",\"key_insight\":\"<=18 word fresh takeaway of what [UTT][LATEST] decided, proposed, changed, or asked\",\"entities\":[\"<=5 proper nouns or key technical terms\"],\"open_loops\":[\"<=2 unresolved questions/actions <=12 words each\"],\"running_summary\":\"<=20 word abstracted summary of [UTT][LATEST]\"}".to_string(),
             user_prompt: guarded_prompt,
             expect_json: true,
             max_output_tokens: 240,
         };
 
         let resp = self.router.complete(&req).await?;
+        let provider_label = resp.model_id.clone();
         let parsed: AmbientPassOutput =
-            serde_json::from_str(&resp.content).unwrap_or(AmbientPassOutput {
+            parse_ambient_json(&resp.content).unwrap_or(AmbientPassOutput {
                 unchanged: true,
                 topic: String::new(),
                 short_term_topic: String::new(),
                 long_term_theme: String::new(),
+                intent: String::new(),
+                key_insight: String::new(),
                 entities: Vec::new(),
                 open_loops: Vec::new(),
                 running_summary: String::new(),
@@ -868,12 +1117,17 @@ impl SlidingWindowBrain {
                 new_topic.as_str()
             };
             let candidate_long = enforce_word_cap(raw_long, 14);
-            if !parsed.unchanged && !new_topic.is_empty() {
+            let effective_changed = !parsed.unchanged || st.conversation_state.revision == 0;
+            if effective_changed && !new_topic.is_empty() {
                 emitted_conv_state = resolve_conversation_state(
                     &mut st,
                     &self.guard,
                     &new_topic,
                     &candidate_long,
+                    &parsed.intent,
+                    &parsed.key_insight,
+                    &provider_label,
+                    latest_embedding.as_deref(),
                     &parsed.entities,
                     now_ms,
                 );
@@ -920,17 +1174,24 @@ impl SlidingWindowBrain {
             }
 
             // v1.1 (`REQ-BRN-08`): refresh the living block's Tinted Inset
-            // running summary from the same Tier-1 pass — only when this batch
-            // anchors into the block, and never after it settled.
-            if !parsed.running_summary.is_empty() {
+            // running summary from the same Tier-1 pass — preferring the crisp
+            // synthesized `key_insight` or `running_summary`, only when this
+            // batch anchors into the block and never after it settled.
+            let best_inset = if !parsed.running_summary.trim().is_empty() {
+                parsed.running_summary.as_str()
+            } else {
+                parsed.key_insight.as_str()
+            };
+            if !best_inset.is_empty() {
                 if let Some(block) = st.active_block.as_mut() {
                     let anchored = batch_ids.iter().any(|id| block.utterance_ids.contains(id));
                     if anchored && block.state != BlockRefinementState::Settled {
                         block.revision += 1;
                         block.state = BlockRefinementState::Refining;
-                        block.summary = self
-                            .guard
-                            .sanitize_outbound(&enforce_word_cap(&parsed.running_summary, RUNNING_SUMMARY_WORD_CAP));
+                        block.summary = self.guard.sanitize_outbound(&enforce_word_cap(
+                            best_inset,
+                            RUNNING_SUMMARY_WORD_CAP,
+                        ));
                         block_refined = Some(block_refined_event(block));
                     }
                 }
@@ -951,7 +1212,7 @@ impl SlidingWindowBrain {
         if let Some(conv_state) = emitted_conv_state {
             self.bus
                 .publish(MimirEvent::Brain(BrainEvent::ConversationStateUpdated(
-                    conv_state,
+                    Box::new(conv_state),
                 )));
         }
 
@@ -1350,16 +1611,15 @@ fn build_bounded_ambient_prompt(
     let max_chars = max_tokens * 4;
     let mut out = String::with_capacity(2048);
     out.push_str(&format!(
-        "[CTX] mode={:?} granola={} prev_topic=\"{}\"\n",
-        ctx.mode, ctx.granola_active, st.adhd_reel.right_now
+        "[CTX] mode={:?} granola={}\n",
+        ctx.mode, ctx.granola_active
     ));
     if st.conversation_state.revision > 0 {
         out.push_str(&format!(
-            "[CONV_STATE] long_term_theme=\"{}\" stability={:?} anchors=[{}] short_term_topic=\"{}\"\n",
+            "[CONV_STATE] long_term_theme=\"{}\" stability={:?} anchors=[{}]\n",
             st.conversation_state.long_term_theme,
             st.conversation_state.theme_stability,
             st.conversation_state.long_term_anchors.join(", "),
-            st.conversation_state.short_term_topic
         ));
     }
     let max_eps = st.tuning.recent_episode_summaries_max;
@@ -1384,8 +1644,13 @@ fn build_bounded_ambient_prompt(
     // the latest words spoken instead of dropping them.
     let mut selected_lines: Vec<String> = Vec::new();
     let mut used = out.len();
-    for u in st.hot_window.iter().rev() {
-        let line = format!("[UTT] {}: {}\n", u.speaker_tag, u.text.as_str());
+    for (rev_idx, u) in st.hot_window.iter().rev().enumerate() {
+        let prefix = if rev_idx == 0 {
+            "[UTT][LATEST]"
+        } else {
+            "[UTT]"
+        };
+        let line = format!("{prefix} {}: {}\n", u.speaker_tag, u.text.as_str());
         if used + line.len() > max_chars && !selected_lines.is_empty() {
             break;
         }
@@ -1456,14 +1721,20 @@ fn topics_share_theme(current_theme: &str, anchors: &[String], candidate: &str) 
     shared > 0
 }
 
-/// Updates the dual-horizon [`ConversationState`] (immediate short-term topic +
-/// hysteresis-stabilized long-term overarching theme + decaying anchor salience)
-/// using `SpeechGuard`-sanitized text (`REQ-GRD-01`, `SPEC-04`).
+/// Updates the dual-horizon [`ConversationState`] (immediate short-term topic,
+/// hysteresis-stabilized long-term overarching theme, decaying anchor salience,
+/// and optional System-1 embedding cosine drift) using `SpeechGuard`-sanitized
+/// text (`REQ-GRD-01`, `SPEC-04`).
+#[allow(clippy::too_many_arguments)]
 fn resolve_conversation_state(
     st: &mut BrainMutableState,
     guard: &SpeechGuard,
     short_candidate: &str,
     long_candidate: &str,
+    intent: &str,
+    key_insight: &str,
+    active_provider: &str,
+    latest_embedding: Option<&[f32]>,
     batch_entities: &[String],
     now_ms: i64,
 ) -> Option<ConversationState> {
@@ -1475,9 +1746,24 @@ fn resolve_conversation_state(
         .sanitize_outbound(&enforce_word_cap(long_candidate, 14))
         .as_str()
         .to_string();
+    let safe_intent = guard
+        .sanitize_outbound(&enforce_word_cap(intent, 3))
+        .as_str()
+        .to_ascii_lowercase();
+    let safe_insight = guard
+        .sanitize_outbound(&enforce_word_cap(key_insight, 22))
+        .as_str()
+        .to_string();
     if safe_short.is_empty() {
         return None;
     }
+
+    // Compute System-1 semantic similarity against the established long-term
+    // theme centroid (if embeddings are enabled and a centroid exists).
+    let semantic_sim: Option<f32> = match (latest_embedding, st.theme_centroid.as_deref()) {
+        (Some(vec), Some(centroid)) => Some(cosine_similarity(vec, centroid)),
+        _ => None,
+    };
 
     // 1. Decay existing entity salience and reinforce entities mentioned in this batch.
     for (_, weight) in st.entity_salience.values_mut() {
@@ -1518,6 +1804,7 @@ fn resolve_conversation_state(
         .collect();
 
     // 2. Update short-term topic immediately on material change.
+    let drift_threshold = st.tuning.embedding_drift_threshold();
     let cs = &mut st.conversation_state;
     if cs.revision > 0
         && !cs.short_term_topic.is_empty()
@@ -1533,13 +1820,27 @@ fn resolve_conversation_state(
     cs.short_term_entities = safe_short_entities;
     cs.short_term_updated_at_ms = now_ms;
     cs.long_term_anchors = next_anchors;
+    if !safe_intent.is_empty() {
+        cs.conversation_intent = safe_intent;
+    }
+    if !safe_insight.is_empty() {
+        cs.key_insight = safe_insight;
+    }
+    if !active_provider.is_empty() {
+        cs.active_provider = active_provider.to_string();
+    }
+    cs.theme_similarity_pct = semantic_sim.map(|s| (s * 100.0).round().clamp(0.0, 100.0) as u8);
 
-    // 3. Resolve long-term theme with dwell-time + shift-confirmation hysteresis.
+    // 3. Resolve long-term theme with System-1 embedding drift + dwell-time +
+    // shift-confirmation hysteresis.
     let effective_long = if safe_long.is_empty() {
         cs.short_term_topic.clone()
     } else {
         safe_long
     };
+
+    let mut promoted_new_theme = false;
+    let mut stayed_on_theme = false;
 
     match cs.theme_stability {
         ThemeStability::Idle => {
@@ -1548,18 +1849,28 @@ fn resolve_conversation_state(
             cs.candidate_theme = None;
             cs.candidate_confirmations = 0;
             cs.long_term_updated_at_ms = now_ms;
+            promoted_new_theme = true;
         }
         ThemeStability::Forming | ThemeStability::Anchored | ThemeStability::Shifting => {
-            // Compare strictly against the established `long_term_theme` tokens so
-            // newly emerging candidate entities in `long_term_anchors` don't falsely
-            // glue a genuine topic shift back onto the old theme.
-            let stays_on_theme = topics_share_theme(&cs.long_term_theme, &[], &effective_long)
+            let lexical_same = topics_share_theme(&cs.long_term_theme, &[], &effective_long)
                 && topics_share_theme(&cs.long_term_theme, &[], &cs.short_term_topic);
+            // When System-1 embeddings are active, use semantic cosine similarity
+            // as the primary continuity signal so synonym/pronoun-heavy speech stays
+            // anchored while genuine semantic shifts trigger cleanly even if a model
+            // echoes an old keyword.
+            let stays_on_theme = match semantic_sim {
+                Some(sim) => {
+                    sim >= drift_threshold
+                        || (sim >= (drift_threshold - 0.08).max(0.20) && lexical_same)
+                }
+                None => lexical_same,
+            };
 
             if stays_on_theme {
                 cs.theme_stability = ThemeStability::Anchored;
                 cs.candidate_theme = None;
                 cs.candidate_confirmations = 0;
+                stayed_on_theme = true;
             } else {
                 // Divergent topic/theme: accumulate shift confirmations.
                 let continues_candidate = cs
@@ -1595,6 +1906,7 @@ fn resolve_conversation_state(
                     cs.candidate_theme = None;
                     cs.candidate_confirmations = 0;
                     cs.long_term_updated_at_ms = now_ms;
+                    promoted_new_theme = true;
                 } else {
                     cs.theme_stability = ThemeStability::Shifting;
                 }
@@ -1603,7 +1915,61 @@ fn resolve_conversation_state(
     }
 
     cs.revision = cs.revision.saturating_add(1);
-    Some(cs.clone())
+    let updated = cs.clone();
+
+    // Update System-1 theme centroid outside the `cs` borrow.
+    if let Some(vec) = latest_embedding {
+        if promoted_new_theme || st.theme_centroid.is_none() {
+            st.theme_centroid = Some(normalize_vec(vec));
+        } else if stayed_on_theme {
+            if let Some(old) = st.theme_centroid.as_deref() {
+                st.theme_centroid = Some(blend_centroid(old, vec, 0.25));
+            }
+        }
+    }
+
+    Some(updated)
+}
+
+/// Measures what fraction of `summary`'s words appear as contiguous verbatim
+/// 3-gram runs copied from `source_utterances` (`0.0` = fully synthesized,
+/// `1.0` = pure verbatim echo). Used by `mimir-eval` to penalize unhelpful
+/// transcript copying.
+pub fn verbatim_copy_ratio(summary: &str, source_utterances: &[&str]) -> f32 {
+    let sum_words: Vec<String> = summary
+        .split_whitespace()
+        .map(|w| {
+            w.trim_matches(|c: char| !c.is_alphanumeric())
+                .to_ascii_lowercase()
+        })
+        .filter(|w| !w.is_empty())
+        .collect();
+    if sum_words.len() < 3 {
+        return 0.0;
+    }
+    let joined_src = source_utterances
+        .iter()
+        .map(|s| {
+            s.split_whitespace()
+                .map(|w| {
+                    w.trim_matches(|c: char| !c.is_alphanumeric())
+                        .to_ascii_lowercase()
+                })
+                .filter(|w| !w.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut copied = 0usize;
+    let total = sum_words.len() - 2;
+    for win in sum_words.windows(3) {
+        let trigram = win.join(" ");
+        if joined_src.contains(&trigram) {
+            copied += 1;
+        }
+    }
+    copied as f32 / total as f32
 }
 
 pub fn enforce_word_cap(s: &str, max_words: usize) -> String {
@@ -2411,6 +2777,122 @@ mod tests {
             s4.prior_themes.iter().any(|t| t.contains("Panther Lake")),
             "previous overarching theme should move to prior_themes: {s4:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn embedding_drift_anchors_pronouns_and_detects_semantic_shift() {
+        struct MockEmbedder;
+
+        #[async_trait]
+        impl EmbeddingProvider for MockEmbedder {
+            fn id(&self) -> &str {
+                "mock-embed"
+            }
+
+            async fn embed(&self, text: &str) -> Result<Vec<f32>> {
+                let lower = text.to_ascii_lowercase();
+                if lower.contains("kubernetes") || lower.contains("helm") {
+                    // Orthogonal semantic cluster.
+                    Ok(vec![0.0, 1.0, 0.0])
+                } else {
+                    // Primary cluster (covers both Panther Lake and pronoun follow-ups).
+                    Ok(vec![1.0, 0.0, 0.0])
+                }
+            }
+        }
+
+        let (brain, _router, guard, _bus) = make_brain();
+        let brain = brain.with_embedder(Arc::new(MockEmbedder));
+        let mut tuning = brain.current_tuning();
+        tuning.batch_word_threshold = 4;
+        tuning.long_term_theme_min_dwell_secs = 20;
+        tuning.long_term_theme_confirmations = 2;
+        tuning.embedding_drift_threshold_pct = 55;
+        brain.apply_runtime_tuning(&tuning, 0);
+        let ctx = SituationalContext::default();
+
+        // Turn 1: seed Panther Lake theme and centroid [1, 0, 0].
+        brain
+            .ingest_utterance(
+                UtteranceId::new(),
+                guard.sanitize_outbound("Planning the Panther Lake quickstart demo milestones"),
+                false,
+                AddressingClass::MeetingSpeech,
+                15,
+                &ctx,
+                &[],
+                1_000,
+            )
+            .await
+            .unwrap();
+        let s1 = brain.current_conversation_state();
+        assert_eq!(s1.theme_stability, ThemeStability::Forming);
+        assert_eq!(s1.theme_similarity_pct, None);
+
+        // Turn 2: zero lexical overlap ("Fix it before Friday morning"), but
+        // embedding cosine similarity is 1.0 -> promotes to Anchored!
+        brain
+            .ingest_utterance(
+                UtteranceId::new(),
+                guard.sanitize_outbound("Fix it before Friday morning please"),
+                false,
+                AddressingClass::MeetingSpeech,
+                15,
+                &ctx,
+                &[],
+                10_000,
+            )
+            .await
+            .unwrap();
+        let s2 = brain.current_conversation_state();
+        assert_eq!(s2.theme_stability, ThemeStability::Anchored);
+        assert_eq!(s2.theme_similarity_pct, Some(100));
+        assert!(s2.long_term_theme.contains("Panther Lake"));
+
+        // Turn 3: orthogonal embedding [0, 1, 0] -> cosine similarity 0% < 55% -> Shifting!
+        brain
+            .ingest_utterance(
+                UtteranceId::new(),
+                guard.sanitize_outbound("Switching to Kubernetes Helm cluster upgrades now"),
+                false,
+                AddressingClass::MeetingSpeech,
+                15,
+                &ctx,
+                &[],
+                30_000,
+            )
+            .await
+            .unwrap();
+        let s3 = brain.current_conversation_state();
+        assert_eq!(s3.theme_stability, ThemeStability::Shifting);
+        assert_eq!(s3.theme_similarity_pct, Some(0));
+    }
+}
+
+/// Parses structured JSON output from Tier-1 LLMs, tolerating optional markdown
+/// code fences or surrounding prose wrapper text.
+fn parse_ambient_json(raw: &str) -> Option<AmbientPassOutput> {
+    let trimmed = raw.trim();
+    if let Ok(parsed) = serde_json::from_str::<AmbientPassOutput>(trimmed) {
+        return Some(parsed);
+    }
+    let unfenced = trimmed
+        .strip_prefix("```json")
+        .or_else(|| trimmed.strip_prefix("```JSON"))
+        .or_else(|| trimmed.strip_prefix("```"))
+        .map(str::trim)
+        .and_then(|s| s.strip_suffix("```"))
+        .map(str::trim)
+        .unwrap_or(trimmed);
+    if let Ok(parsed) = serde_json::from_str::<AmbientPassOutput>(unfenced) {
+        return Some(parsed);
+    }
+    let start = unfenced.find('{')?;
+    let end = unfenced.rfind('}')?;
+    if end > start {
+        serde_json::from_str::<AmbientPassOutput>(&unfenced[start..=end]).ok()
+    } else {
+        None
     }
 }
 

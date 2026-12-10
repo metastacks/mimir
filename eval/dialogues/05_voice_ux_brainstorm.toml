@@ -1,0 +1,45 @@
+id = "05_voice_ux_brainstorm"
+description = "Realistic Mimir product brainstorming session shifting from sliding-window memory tuning to automated evaluation metrics."
+
+[[turns]]
+ts_ms = 0
+text = "I want Mimir's sliding context window to be tunable at runtime so I can control how far back previous speech influences interpretations."
+expected_theme = "Mimir sliding context window design"
+expected_theme_keywords = ["Mimir", "sliding", "context", "window", "runtime"]
+expected_short_keywords = ["sliding", "context window", "runtime"]
+
+[[turns]]
+ts_ms = 12000
+text = "Having both a short-term tactical topic and a long-term overarching theme makes the bottom HUD way more useful during calls."
+expected_theme = "Mimir sliding context window design"
+expected_theme_keywords = ["Mimir", "short-term", "long-term", "theme", "context", "HUD"]
+expected_short_keywords = ["short-term", "long-term", "theme", "HUD"]
+
+[[turns]]
+ts_ms = 24000
+text = "Right now the fallback heuristic just echoes the first twelve words verbatim, which is super unhelpful compared to a real local model."
+expected_theme = "Mimir sliding context window design"
+expected_theme_keywords = ["Mimir", "heuristic", "model", "context", "theme", "summaries"]
+expected_short_keywords = ["heuristic", "verbatim", "local model"]
+
+[[turns]]
+ts_ms = 100000
+text = "Let's build an automated evaluation harness in mimir-eval to sweep parameters and watch each turn's inferred theme and latency."
+expected_theme = "Automated brain evaluation harness"
+expected_theme_keywords = ["evaluation", "harness", "mimir-eval", "sweep", "benchmark"]
+expected_short_keywords = ["mimir-eval", "sweep", "harness"]
+theme_shift_here = true
+
+[[turns]]
+ts_ms = 112000
+text = "We should score tangent immunity, WindowDiff on theme shifts, and a verbatim copy ratio so we can compare Ollama 3B against Gemini Flash."
+expected_theme = "Automated brain evaluation harness"
+expected_theme_keywords = ["evaluation", "WindowDiff", "tangent", "Ollama", "Gemini", "harness"]
+expected_short_keywords = ["WindowDiff", "tangent", "Ollama", "Gemini"]
+
+[[turns]]
+ts_ms = 124000
+text = "And generate a side-by-side HTML report so we can inspect every iteration visually and pick the best defaults."
+expected_theme = "Automated brain evaluation harness"
+expected_theme_keywords = ["HTML", "report", "evaluation", "harness", "iteration"]
+expected_short_keywords = ["HTML", "report", "iteration"]
