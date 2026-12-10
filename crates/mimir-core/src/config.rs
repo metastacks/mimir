@@ -191,8 +191,129 @@ pub struct BrainConfig {
     pub batch_word_threshold: usize,
     pub batch_max_staleness_ms: u64,
     pub max_hot_window_utterances: usize,
+    pub hot_window_max_age_secs: u64,
     pub max_context_tokens: usize,
+    pub recent_episode_summaries_max: usize,
+    pub block_coalesce_window_ms: i64,
     pub adhd_reel_min_update_interval_ms: i64,
+    pub prefetch_cooldown_secs: u64,
+}
+
+/// Live-adjustable sliding context window, episode carry-over, batching, block
+/// coalescing, ADHD reel cadence, and prefetch cooldown parameters (`SPEC-04`, `SPEC-07`).
+///
+/// Defaults match the verified `mimir-eval` baseline bit-for-bit; runtime UI
+/// changes apply immediately in `mimird` without restarting and can optionally
+/// be persisted to `config.toml`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RuntimeBrainTuning {
+    /// Maximum recent utterances kept in the hot sliding window (`1..=60`, default `25`).
+    pub hot_window_max_utterances: usize,
+    /// Maximum age (seconds) of utterances kept in the hot window (`15..=600`, default `120`).
+    pub hot_window_max_age_secs: u64,
+    /// Prompt token ceiling for ambient & direct interpretations (`500..=8000`, default `2500`).
+    pub max_context_tokens: usize,
+    /// Compacted older episode summaries re-injected into prompts (`0..=8`, default `5`).
+    pub recent_episode_summaries_max: usize,
+    /// Quiet pause (ms) before triggering an ambient interpretation pass (`1000..=12000`, default `4000`).
+    pub batch_quiet_window_ms: u64,
+    /// Accumulated words forcing an interpretation refresh mid-speech (`10..=150`, default `50`).
+    pub batch_word_threshold: usize,
+    /// Maximum wait (ms) before forcing a refresh during continuous talk (`4000..=45000`, default `15000`).
+    pub batch_max_staleness_ms: u64,
+    /// Quiet gap (ms) before starting a new timeline interpretation block (`1500..=15000`, default `4000`).
+    pub block_coalesce_window_ms: i64,
+    /// Minimum interval (ms) between ADHD Context Reel topic switches (`1500..=30000`, default `8000`).
+    pub adhd_reel_min_update_interval_ms: i64,
+    /// Deduplication cooldown (seconds) before re-querying connectors for the same entity (`15..=600`, default `300`).
+    pub prefetch_cooldown_secs: u64,
+}
+
+impl Default for RuntimeBrainTuning {
+    fn default() -> Self {
+        Self {
+            hot_window_max_utterances: 25,
+            hot_window_max_age_secs: 120,
+            max_context_tokens: 2_500,
+            recent_episode_summaries_max: 5,
+            batch_quiet_window_ms: 4_000,
+            batch_word_threshold: 50,
+            batch_max_staleness_ms: 15_000,
+            block_coalesce_window_ms: 4_000,
+            adhd_reel_min_update_interval_ms: 8_000,
+            prefetch_cooldown_secs: 300,
+        }
+    }
+}
+
+impl RuntimeBrainTuning {
+    /// Short, tight memory: only the most recent few utterances shape interpretation
+    /// with zero older-episode carry-over.
+    pub fn preset_laser_focus() -> Self {
+        Self {
+            hot_window_max_utterances: 4,
+            hot_window_max_age_secs: 35,
+            max_context_tokens: 1_000,
+            recent_episode_summaries_max: 0,
+            batch_quiet_window_ms: 2_500,
+            batch_word_threshold: 25,
+            batch_max_staleness_ms: 8_000,
+            block_coalesce_window_ms: 2_500,
+            adhd_reel_min_update_interval_ms: 3_000,
+            prefetch_cooldown_secs: 60,
+        }
+    }
+
+    /// Snappy, live responsiveness with medium short-term context.
+    pub fn preset_rapid_live() -> Self {
+        Self {
+            hot_window_max_utterances: 10,
+            hot_window_max_age_secs: 75,
+            max_context_tokens: 1_800,
+            recent_episode_summaries_max: 2,
+            batch_quiet_window_ms: 1_800,
+            batch_word_threshold: 20,
+            batch_max_staleness_ms: 7_000,
+            block_coalesce_window_ms: 3_000,
+            adhd_reel_min_update_interval_ms: 2_500,
+            prefetch_cooldown_secs: 45,
+        }
+    }
+
+    /// Deep conversational continuity for long technical meetings or brainstorming.
+    pub fn preset_deep_meeting() -> Self {
+        Self {
+            hot_window_max_utterances: 45,
+            hot_window_max_age_secs: 360,
+            max_context_tokens: 5_000,
+            recent_episode_summaries_max: 8,
+            batch_quiet_window_ms: 5_000,
+            batch_word_threshold: 70,
+            batch_max_staleness_ms: 20_000,
+            block_coalesce_window_ms: 6_000,
+            adhd_reel_min_update_interval_ms: 12_000,
+            prefetch_cooldown_secs: 300,
+        }
+    }
+
+    /// Returns a bounds-clamped copy obeying safe memory & batching invariants.
+    pub fn sanitized(&self) -> Self {
+        Self {
+            hot_window_max_utterances: self.hot_window_max_utterances.clamp(1, 60),
+            hot_window_max_age_secs: self.hot_window_max_age_secs.clamp(5, 600),
+            max_context_tokens: self.max_context_tokens.clamp(400, 8_000),
+            recent_episode_summaries_max: self.recent_episode_summaries_max.clamp(0, 8),
+            batch_quiet_window_ms: self.batch_quiet_window_ms.clamp(100, 12_000),
+            batch_word_threshold: self.batch_word_threshold.clamp(1, 150),
+            batch_max_staleness_ms: self.batch_max_staleness_ms.clamp(500, 45_000),
+            block_coalesce_window_ms: self.block_coalesce_window_ms.clamp(500, 15_000),
+            adhd_reel_min_update_interval_ms: self
+                .adhd_reel_min_update_interval_ms
+                .clamp(0, 30_000),
+            prefetch_cooldown_secs: self.prefetch_cooldown_secs.clamp(5, 600),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -288,8 +409,12 @@ impl Default for BrainConfig {
             batch_word_threshold: 50,
             batch_max_staleness_ms: 15_000,
             max_hot_window_utterances: 25,
+            hot_window_max_age_secs: 120,
             max_context_tokens: 2_500,
+            recent_episode_summaries_max: 5,
+            block_coalesce_window_ms: 4_000,
             adhd_reel_min_update_interval_ms: 8_000,
+            prefetch_cooldown_secs: 300,
         }
     }
 }
@@ -405,5 +530,37 @@ impl MimirConfig {
         self.audio.hangover_silence_ms = clean.hangover_silence_ms;
         self.stt.agc_max_gain = clean.agc_max_gain;
         self.stt.partial_stride_ms = clean.partial_stride_ms;
+    }
+
+    /// Extracts the current runtime-tunable sliding context window & brain parameters.
+    pub fn runtime_brain_tuning(&self) -> RuntimeBrainTuning {
+        RuntimeBrainTuning {
+            hot_window_max_utterances: self.brain.max_hot_window_utterances,
+            hot_window_max_age_secs: self.brain.hot_window_max_age_secs,
+            max_context_tokens: self.brain.max_context_tokens,
+            recent_episode_summaries_max: self.brain.recent_episode_summaries_max,
+            batch_quiet_window_ms: self.brain.batch_quiet_window_ms,
+            batch_word_threshold: self.brain.batch_word_threshold,
+            batch_max_staleness_ms: self.brain.batch_max_staleness_ms,
+            block_coalesce_window_ms: self.brain.block_coalesce_window_ms,
+            adhd_reel_min_update_interval_ms: self.brain.adhd_reel_min_update_interval_ms,
+            prefetch_cooldown_secs: self.brain.prefetch_cooldown_secs,
+        }
+        .sanitized()
+    }
+
+    /// Writes sanitized runtime brain/context-window tuning values back into `self`.
+    pub fn apply_runtime_brain_tuning(&mut self, tuning: &RuntimeBrainTuning) {
+        let clean = tuning.sanitized();
+        self.brain.max_hot_window_utterances = clean.hot_window_max_utterances;
+        self.brain.hot_window_max_age_secs = clean.hot_window_max_age_secs;
+        self.brain.max_context_tokens = clean.max_context_tokens;
+        self.brain.recent_episode_summaries_max = clean.recent_episode_summaries_max;
+        self.brain.batch_quiet_window_ms = clean.batch_quiet_window_ms;
+        self.brain.batch_word_threshold = clean.batch_word_threshold;
+        self.brain.batch_max_staleness_ms = clean.batch_max_staleness_ms;
+        self.brain.block_coalesce_window_ms = clean.block_coalesce_window_ms;
+        self.brain.adhd_reel_min_update_interval_ms = clean.adhd_reel_min_update_interval_ms;
+        self.brain.prefetch_cooldown_secs = clean.prefetch_cooldown_secs;
     }
 }

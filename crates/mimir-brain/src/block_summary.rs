@@ -194,7 +194,12 @@ impl ActiveBlock {
     /// Same-mode coalescing rule (`REQ-UI-09`): consecutive same-mode
     /// utterances separated by `< 4.0 s` join the living block.
     pub fn should_coalesce(&self, mode_key: &str, now_ms: i64) -> bool {
-        self.mode_key == mode_key && (now_ms - self.last_ended_ms).abs() < BLOCK_COALESCE_WINDOW_MS
+        self.should_coalesce_with_window(mode_key, now_ms, BLOCK_COALESCE_WINDOW_MS)
+    }
+
+    /// Same-mode coalescing rule with a runtime-adjustable merge window (`SPEC-04`, `SPEC-07`).
+    pub fn should_coalesce_with_window(&self, mode_key: &str, now_ms: i64, window_ms: i64) -> bool {
+        self.mode_key == mode_key && (now_ms - self.last_ended_ms).abs() < window_ms.max(500)
     }
 
     /// Coalesces another utterance into the living block. Reopening a settled

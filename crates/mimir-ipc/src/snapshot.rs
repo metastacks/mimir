@@ -100,6 +100,10 @@ impl SnapshotReducer {
                 self.snapshot.audio_tuning = tuning.clone();
                 changed = true;
             }
+            MimirEvent::BrainTuningUpdated(tuning) => {
+                self.snapshot.brain_tuning = tuning.clone();
+                changed = true;
+            }
             MimirEvent::Ui(command) => self.fold_ui_command(command, &mut changed),
             MimirEvent::Addressing(_) | MimirEvent::ActionExecuted { .. } => {}
         }

@@ -31,7 +31,7 @@ Design a **calm, ultra-scannable, low-power user interface** centered around a s
 - `REQ-UI-01`: On macOS, Mimir MUST run as a menu bar accessory app (`LSUIElement` / `NSApplicationActivationPolicy::Accessory`) with **no Dock icon** and a minimal crisp template icon in the top-right menu bar.
 - `REQ-UI-02`: Clicking the menu bar icon (or pressing the toggle shortcut) MUST open a top-right **Popover HUD** anchored beneath the menu bar icon, supporting both **Auto-Hide** (dismiss on click-outside) and **Pin-On-Top** (stay visible beside Zoom/Meet without stealing focus).
 - `REQ-UI-03`: The Popover HUD MUST present three clearly separated zones:
-  1. **Top Status & Audio Strip** (mic, live VAD/level visual, meeting/mute/Granola badges, localized build/version strip, collapsible live `⚙` Audio & VAD Tuning drawer with live dBFS/VAD readout, presets, sliders, and Save-to-`config.toml`, controls)
+  1. **Top Status & Audio Strip** (mic, live VAD/level visual, meeting/mute/Granola badges, localized build/version strip, collapsible live `⚙` Tuning drawer with two tabs — `Audio & VAD` with live dBFS/VAD readout, presets, sliders, and `Context Window` with sliding-window/batching/episode presets, sliders, `Clear Window`, and Save-to-`config.toml` — controls)
   2. **Middle Live Interpretation & Transcript Stream** (real-time STT, Mimir interpretation annotations, retrieved context cards, direct chat/actions)
   3. **Bottom Pinned "ADHD Context Reel"** (always visible, never scrolled out of sight)
 - `REQ-UI-04`: When the Popover HUD is closed/hidden, UI rendering MUST consume **0% GPU and ~0% CPU** (no hidden animation frames or continuous re-renders; core events queue or update lightweight state snapshots only).

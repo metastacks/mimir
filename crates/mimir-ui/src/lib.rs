@@ -31,8 +31,8 @@ use dioxus::prelude::*;
 use mimir_core::{
     AddressingClass, AdhdContextReel, AudioEvent, BrainEvent, ContextMode, EventBus, EventId,
     GuardEvent, GuardedText, InteractionId, MenuBarState, MimirEvent, RedactionKind,
-    RuntimeAudioTuning, SituationalContext, SkillEvent, TranscriptEvent, UiCommand, UiSnapshot,
-    UserPromptRequest, UtteranceId,
+    RuntimeAudioTuning, RuntimeBrainTuning, SituationalContext, SkillEvent, TranscriptEvent,
+    UiCommand, UiSnapshot, UserPromptRequest, UtteranceId,
 };
 #[cfg(feature = "desktop-shell")]
 use mimir_core::MuteState;
@@ -75,6 +75,7 @@ pub struct HudStateModel {
     pub last_vad_prob: f32,
     pub is_speech_active: bool,
     pub audio_tuning: RuntimeAudioTuning,
+    pub brain_tuning: RuntimeBrainTuning,
     pub context: SituationalContext,
     /// v1.1 Option D Timeline Rail (`REQ-UI-09`): the single chronological
     /// Zone 2 stream — coalesced statement blocks, newest last.
@@ -120,6 +121,7 @@ impl Default for HudStateModel {
             last_vad_prob: 0.0,
             is_speech_active: false,
             audio_tuning: RuntimeAudioTuning::default(),
+            brain_tuning: RuntimeBrainTuning::default(),
             context: SituationalContext::default(),
             timeline: VecDeque::new(),
             skill_pills: VecDeque::new(),
@@ -409,10 +411,16 @@ impl HudStateModel {
                 UiCommand::UpdateAudioTuning { tuning, .. } => {
                     self.audio_tuning = tuning.sanitized();
                 }
+                UiCommand::UpdateBrainTuning { tuning, .. } => {
+                    self.brain_tuning = tuning.sanitized();
+                }
                 _ => {}
             },
             MimirEvent::AudioTuningUpdated(tuning) => {
                 self.audio_tuning = tuning.sanitized();
+            }
+            MimirEvent::BrainTuningUpdated(tuning) => {
+                self.brain_tuning = tuning.sanitized();
             }
             _ => {}
         }
@@ -466,6 +474,7 @@ impl HudStateModel {
         self.privacy_paused = snap.privacy_paused;
         self.is_speech_active = snap.is_speech_active;
         self.audio_tuning = snap.audio_tuning.sanitized();
+        self.brain_tuning = snap.brain_tuning.sanitized();
         self.adhd_reel = snap.adhd_reel.clone();
         self.active_prompt = snap.active_prompt.clone();
 
@@ -1010,7 +1019,9 @@ fn MimirHudApp() -> Element {
     let mut input_draft = use_signal(String::new);
     let mut show_test_bar = use_signal(|| false);
     let mut show_tuning_drawer = use_signal(|| false);
+    let mut tuning_tab = use_signal(|| "audio"); // "audio" | "context"
     let mut tuning_saved_notice = use_signal(|| false);
+    let mut brain_saved_notice = use_signal(|| false);
     let mut last_shown_at = use_signal(std::time::Instant::now);
 
     // v1.1 (`REQ-UI-12`): pin Zone 2's scroll viewport to the live edge whenever
@@ -1317,7 +1328,7 @@ fn MimirHudApp() -> Element {
                     div {
                         style: "display: flex; gap: 4px; align-items: center;",
                         button {
-                            title: "Live Audio & VAD Tuning",
+                            title: "Live Audio, VAD & Context Window Tuning",
                             style: if *show_tuning_drawer.read() {
                                 "background: rgba(56, 189, 248, 0.28); color: #7dd3fc; border: none; border-radius: 6px; padding: 3px 6px; font-size: 11px; cursor: pointer;"
                             } else {
@@ -1327,6 +1338,7 @@ fn MimirHudApp() -> Element {
                                 let cur = *show_tuning_drawer.read();
                                 show_tuning_drawer.set(!cur);
                                 tuning_saved_notice.set(false);
+                                brain_saved_notice.set(false);
                             },
                             "⚙"
                         }
@@ -1485,10 +1497,12 @@ fn MimirHudApp() -> Element {
                     }
                 }
 
-                // Live Runtime Audio & VAD Tuning Drawer (`⚙`, `SPEC-07`)
+                // Live Runtime Tuning Drawer (`⚙`, `SPEC-04`, `SPEC-07`): Audio/VAD & Sliding Context Window
                 if *show_tuning_drawer.read() {
                     {
+                        let active_tab = *tuning_tab.read();
                         let t = snap.audio_tuning.clone();
+                        let b = snap.brain_tuning.clone();
                         let floor_db = t.vad_floor_dbfs();
                         let mic_above_floor = snap.last_rms_db >= floor_db;
                         let mic_col = if mic_above_floor { "#34d399" } else { "#94a3b8" };
@@ -1517,6 +1531,19 @@ fn MimirHudApp() -> Element {
                                 }));
                             }
                         };
+                        let publish_brain = {
+                            let bus_pub = bus.clone();
+                            move |next: RuntimeBrainTuning, persist: bool| {
+                                let clean = next.sanitized();
+                                hud.write().brain_tuning = clean.clone();
+                                brain_saved_notice.set(persist);
+                                bus_pub.publish(MimirEvent::Ui(UiCommand::UpdateBrainTuning {
+                                    tuning: clean,
+                                    persist,
+                                }));
+                            }
+                        };
+                        let bus_clear_ctx = bus.clone();
                         let mut p_bal = publish_tuning.clone();
                         let mut p_soft = publish_tuning.clone();
                         let mut p_long = publish_tuning.clone();
@@ -1540,248 +1567,580 @@ fn MimirHudApp() -> Element {
                         let t_agc = t.clone();
                         let t_part = t.clone();
                         let t_save = t.clone();
+
+                        let mut pb_bal = publish_brain.clone();
+                        let mut pb_laser = publish_brain.clone();
+                        let mut pb_rapid = publish_brain.clone();
+                        let mut pb_deep = publish_brain.clone();
+                        let mut pb_utts = publish_brain.clone();
+                        let mut pb_age = publish_brain.clone();
+                        let mut pb_tok = publish_brain.clone();
+                        let mut pb_eps = publish_brain.clone();
+                        let mut pb_quiet = publish_brain.clone();
+                        let mut pb_words = publish_brain.clone();
+                        let mut pb_stale = publish_brain.clone();
+                        let mut pb_coal = publish_brain.clone();
+                        let mut pb_reel = publish_brain.clone();
+                        let mut pb_pref = publish_brain.clone();
+                        let mut pb_save = publish_brain.clone();
+                        let mut pb_reset = publish_brain.clone();
+                        let b_utts = b.clone();
+                        let b_age = b.clone();
+                        let b_tok = b.clone();
+                        let b_eps = b.clone();
+                        let b_quiet = b.clone();
+                        let b_words = b.clone();
+                        let b_stale = b.clone();
+                        let b_coal = b.clone();
+                        let b_reel = b.clone();
+                        let b_pref = b.clone();
+                        let b_save = b.clone();
                         rsx! {
                             div {
                                 style: "margin-top: 8px; padding: 8px; border-radius: 8px; \
                                         background: rgba(15, 23, 42, 0.78); border: 1px solid rgba(56, 189, 248, 0.28); \
-                                        font-size: 10.5px; color: #cbd5e1; max-height: 300px; overflow-y: auto;",
-                                // Live acoustic meter readout so user can dial directly against their mic floor
+                                        font-size: 10.5px; color: #cbd5e1; max-height: 320px; overflow-y: auto;",
+                                // Drawer tab bar: Audio & VAD | Context Window
                                 div {
-                                    style: "display: flex; justify-content: space-between; align-items: center; \
-                                            padding: 4px 6px; margin-bottom: 6px; border-radius: 6px; \
-                                            background: rgba(30, 41, 59, 0.9); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; \
-                                            font-variant-numeric: tabular-nums; font-size: 10px;",
-                                    span { style: "color: {mic_col};", "Mic {snap.last_rms_db:.1} dBFS" }
-                                    span { style: "color: {vad_col};", "VAD {snap.last_vad_prob:.2}" }
-                                    span {
-                                        style: if snap.is_speech_active { "color: #34d399; font-weight: 700;" } else { "color: #64748b;" },
-                                        if snap.is_speech_active { "● SPEAKING" } else { "○ IDLE" }
+                                    style: "display: flex; gap: 4px; margin-bottom: 7px; padding-bottom: 6px; border-bottom: 1px solid rgba(148,163,184,0.16);",
+                                    button {
+                                        style: if active_tab == "audio" {
+                                            "flex: 1; background: rgba(56, 189, 248, 0.25); color: #e0f2fe; border: 1px solid rgba(56,189,248,0.45); border-radius: 6px; padding: 4px 6px; font-size: 10.5px; font-weight: 600; cursor: pointer;"
+                                        } else {
+                                            "flex: 1; background: rgba(148, 163, 184, 0.12); color: #94a3b8; border: 1px solid transparent; border-radius: 6px; padding: 4px 6px; font-size: 10.5px; cursor: pointer;"
+                                        },
+                                        onclick: move |_| tuning_tab.set("audio"),
+                                        "🎙 Audio & VAD"
+                                    }
+                                    button {
+                                        style: if active_tab == "context" {
+                                            "flex: 1; background: rgba(167, 139, 250, 0.28); color: #ede9fe; border: 1px solid rgba(167,139,250,0.48); border-radius: 6px; padding: 4px 6px; font-size: 10.5px; font-weight: 600; cursor: pointer;"
+                                        } else {
+                                            "flex: 1; background: rgba(148, 163, 184, 0.12); color: #94a3b8; border: 1px solid transparent; border-radius: 6px; padding: 4px 6px; font-size: 10.5px; cursor: pointer;"
+                                        },
+                                        onclick: move |_| tuning_tab.set("context"),
+                                        "🧠 Context Window"
                                     }
                                 }
-                                // 1-click tuning presets
-                                div {
-                                    style: "display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 7px;",
-                                    button {
-                                        style: "background: rgba(148,163,184,0.18); color: #e2e8f0; border: none; border-radius: 5px; padding: 3px 6px; font-size: 10px; cursor: pointer;",
-                                        onclick: move |_| p_bal(RuntimeAudioTuning::default(), false),
-                                        "Balanced"
-                                    }
-                                    button {
-                                        style: "background: rgba(16,185,129,0.22); color: #6ee7b7; border: none; border-radius: 5px; padding: 3px 6px; font-size: 10px; cursor: pointer;",
-                                        onclick: move |_| p_soft(RuntimeAudioTuning::preset_soft_desk(), false),
-                                        "Soft / Desk Mic"
-                                    }
-                                    button {
-                                        style: "background: rgba(56,189,248,0.22); color: #7dd3fc; border: none; border-radius: 5px; padding: 3px 6px; font-size: 10px; cursor: pointer;",
-                                        onclick: move |_| p_long(RuntimeAudioTuning::preset_long_thoughts(), false),
-                                        "No-Chop / Long Pauses"
-                                    }
-                                    button {
-                                        style: "background: rgba(245,158,11,0.22); color: #fcd34d; border: none; border-radius: 5px; padding: 3px 6px; font-size: 10px; cursor: pointer;",
-                                        onclick: move |_| p_noisy(RuntimeAudioTuning::preset_noisy_room(), false),
-                                        "Noisy Room"
-                                    }
-                                }
-                                // Slider grid
-                                div {
-                                    style: "display: flex; flex-direction: column; gap: 6px;",
-                                    // 1. Noise Gate Floor (dBFS -> linear RMS)
+                                if active_tab == "audio" {
+                                    // Live acoustic meter readout so user can dial directly against their mic floor
                                     div {
-                                        div {
-                                            style: "display: flex; justify-content: space-between;",
-                                            span { title: "Hard amplitude floor gate below which frames are treated as room noise.", "Noise Gate (Floor)" }
-                                            span { style: "font-family: ui-monospace, monospace; color: #f8fafc;", "{floor_db:.1} dBFS ({t.vad_floor_rms:.3})" }
-                                        }
-                                        input {
-                                            r#type: "range",
-                                            min: "-54",
-                                            max: "-28",
-                                            step: "1",
-                                            value: "{floor_db.round() as i32}",
-                                            style: "width: 100%; accent-color: #38bdf8;",
-                                            oninput: move |e| {
-                                                if let Ok(db) = e.value().parse::<f32>() {
-                                                    let mut next = t_floor.clone();
-                                                    next.vad_floor_rms = 10f32.powf(db / 20.0);
-                                                    p_floor(next, false);
-                                                }
-                                            },
+                                        style: "display: flex; justify-content: space-between; align-items: center; \
+                                                padding: 4px 6px; margin-bottom: 6px; border-radius: 6px; \
+                                                background: rgba(30, 41, 59, 0.9); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; \
+                                                font-variant-numeric: tabular-nums; font-size: 10px;",
+                                        span { style: "color: {mic_col};", "Mic {snap.last_rms_db:.1} dBFS" }
+                                        span { style: "color: {vad_col};", "VAD {snap.last_vad_prob:.2}" }
+                                        span {
+                                            style: if snap.is_speech_active { "color: #34d399; font-weight: 700;" } else { "color: #64748b;" },
+                                            if snap.is_speech_active { "● SPEAKING" } else { "○ IDLE" }
                                         }
                                     }
-                                    // 2. SNR Margin
+                                    // 1-click tuning presets
                                     div {
-                                        div {
-                                            style: "display: flex; justify-content: space-between;",
-                                            span { title: "Minimum signal-to-noise ratio above adaptive room noise floor.", "SNR Margin (Voice vs Floor)" }
-                                            span { style: "font-family: ui-monospace, monospace; color: #f8fafc;", "{t.vad_snr_min:.1}×" }
+                                        style: "display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 7px;",
+                                        button {
+                                            style: "background: rgba(148,163,184,0.18); color: #e2e8f0; border: none; border-radius: 5px; padding: 3px 6px; font-size: 10px; cursor: pointer;",
+                                            onclick: move |_| p_bal(RuntimeAudioTuning::default(), false),
+                                            "Balanced"
                                         }
-                                        input {
-                                            r#type: "range",
-                                            min: "1.2",
-                                            max: "5.5",
-                                            step: "0.1",
-                                            value: "{t.vad_snr_min:.1}",
-                                            style: "width: 100%; accent-color: #38bdf8;",
-                                            oninput: move |e| {
-                                                if let Ok(v) = e.value().parse::<f32>() {
-                                                    let mut next = t_snr.clone();
-                                                    next.vad_snr_min = v;
-                                                    p_snr(next, false);
-                                                }
-                                            },
+                                        button {
+                                            style: "background: rgba(16,185,129,0.22); color: #6ee7b7; border: none; border-radius: 5px; padding: 3px 6px; font-size: 10px; cursor: pointer;",
+                                            onclick: move |_| p_soft(RuntimeAudioTuning::preset_soft_desk(), false),
+                                            "Soft / Desk Mic"
+                                        }
+                                        button {
+                                            style: "background: rgba(56,189,248,0.22); color: #7dd3fc; border: none; border-radius: 5px; padding: 3px 6px; font-size: 10px; cursor: pointer;",
+                                            onclick: move |_| p_long(RuntimeAudioTuning::preset_long_thoughts(), false),
+                                            "No-Chop / Long Pauses"
+                                        }
+                                        button {
+                                            style: "background: rgba(245,158,11,0.22); color: #fcd34d; border: none; border-radius: 5px; padding: 3px 6px; font-size: 10px; cursor: pointer;",
+                                            onclick: move |_| p_noisy(RuntimeAudioTuning::preset_noisy_room(), false),
+                                            "Noisy Room"
                                         }
                                     }
-                                    // 3. Onset Hysteresis (High threshold)
+                                    // Slider grid
                                     div {
+                                        style: "display: flex; flex-direction: column; gap: 6px;",
+                                        // 1. Noise Gate Floor (dBFS -> linear RMS)
                                         div {
-                                            style: "display: flex; justify-content: space-between;",
-                                            span { title: "VAD probability required to START an utterance (upper hysteresis threshold).", "Onset Start (Hysteresis Hi)" }
-                                            span { style: "font-family: ui-monospace, monospace; color: #f8fafc;", "{t.speech_start_threshold:.2}" }
+                                            div {
+                                                style: "display: flex; justify-content: space-between;",
+                                                span { title: "Hard amplitude floor gate below which frames are treated as room noise.", "Noise Gate (Floor)" }
+                                                span { style: "font-family: ui-monospace, monospace; color: #f8fafc;", "{floor_db:.1} dBFS ({t.vad_floor_rms:.3})" }
+                                            }
+                                            input {
+                                                r#type: "range",
+                                                min: "-54",
+                                                max: "-28",
+                                                step: "1",
+                                                value: "{floor_db.round() as i32}",
+                                                style: "width: 100%; accent-color: #38bdf8;",
+                                                oninput: move |e| {
+                                                    if let Ok(db) = e.value().parse::<f32>() {
+                                                        let mut next = t_floor.clone();
+                                                        next.vad_floor_rms = 10f32.powf(db / 20.0);
+                                                        p_floor(next, false);
+                                                    }
+                                                },
+                                            }
                                         }
-                                        input {
-                                            r#type: "range",
-                                            min: "0.15",
-                                            max: "0.85",
-                                            step: "0.05",
-                                            value: "{t.speech_start_threshold:.2}",
-                                            style: "width: 100%; accent-color: #38bdf8;",
-                                            oninput: move |e| {
-                                                if let Ok(v) = e.value().parse::<f32>() {
-                                                    let mut next = t_start.clone();
-                                                    next.speech_start_threshold = v;
-                                                    p_start(next, false);
-                                                }
-                                            },
+                                        // 2. SNR Margin
+                                        div {
+                                            div {
+                                                style: "display: flex; justify-content: space-between;",
+                                                span { title: "Minimum signal-to-noise ratio above adaptive room noise floor.", "SNR Margin (Voice vs Floor)" }
+                                                span { style: "font-family: ui-monospace, monospace; color: #f8fafc;", "{t.vad_snr_min:.1}×" }
+                                            }
+                                            input {
+                                                r#type: "range",
+                                                min: "1.2",
+                                                max: "5.5",
+                                                step: "0.1",
+                                                value: "{t.vad_snr_min:.1}",
+                                                style: "width: 100%; accent-color: #38bdf8;",
+                                                oninput: move |e| {
+                                                    if let Ok(v) = e.value().parse::<f32>() {
+                                                        let mut next = t_snr.clone();
+                                                        next.vad_snr_min = v;
+                                                        p_snr(next, false);
+                                                    }
+                                                },
+                                            }
+                                        }
+                                        // 3. Onset Hysteresis (High threshold)
+                                        div {
+                                            div {
+                                                style: "display: flex; justify-content: space-between;",
+                                                span { title: "VAD probability required to START an utterance (upper hysteresis threshold).", "Onset Start (Hysteresis Hi)" }
+                                                span { style: "font-family: ui-monospace, monospace; color: #f8fafc;", "{t.speech_start_threshold:.2}" }
+                                            }
+                                            input {
+                                                r#type: "range",
+                                                min: "0.15",
+                                                max: "0.85",
+                                                step: "0.05",
+                                                value: "{t.speech_start_threshold:.2}",
+                                                style: "width: 100%; accent-color: #38bdf8;",
+                                                oninput: move |e| {
+                                                    if let Ok(v) = e.value().parse::<f32>() {
+                                                        let mut next = t_start.clone();
+                                                        next.speech_start_threshold = v;
+                                                        p_start(next, false);
+                                                    }
+                                                },
+                                            }
+                                        }
+                                        // 4. Keep-Alive Hysteresis (Low threshold)
+                                        div {
+                                            div {
+                                                style: "display: flex; justify-content: space-between;",
+                                                span { title: "Lower VAD probability that keeps an active utterance alive across softer syllables.", "Keep-Alive (Hysteresis Lo)" }
+                                                span { style: "font-family: ui-monospace, monospace; color: #f8fafc;", "{t.speech_end_threshold:.2}" }
+                                            }
+                                            input {
+                                                r#type: "range",
+                                                min: "0.05",
+                                                max: "0.70",
+                                                step: "0.05",
+                                                value: "{t.speech_end_threshold:.2}",
+                                                style: "width: 100%; accent-color: #38bdf8;",
+                                                oninput: move |e| {
+                                                    if let Ok(v) = e.value().parse::<f32>() {
+                                                        let mut next = t_end.clone();
+                                                        next.speech_end_threshold = v;
+                                                        p_end(next, false);
+                                                    }
+                                                },
+                                            }
+                                        }
+                                        // 5. Onset Debounce Frames
+                                        div {
+                                            div {
+                                                style: "display: flex; justify-content: space-between;",
+                                                span { title: "Consecutive 32 ms voiced frames required before opening an utterance.", "Onset Debounce" }
+                                                span { style: "font-family: ui-monospace, monospace; color: #f8fafc;", "{t.speech_start_frames} frames ({start_ms} ms)" }
+                                            }
+                                            input {
+                                                r#type: "range",
+                                                min: "2",
+                                                max: "10",
+                                                step: "1",
+                                                value: "{t.speech_start_frames}",
+                                                style: "width: 100%; accent-color: #38bdf8;",
+                                                oninput: move |e| {
+                                                    if let Ok(v) = e.value().parse::<u32>() {
+                                                        let mut next = t_frames.clone();
+                                                        next.speech_start_frames = v;
+                                                        p_frames(next, false);
+                                                    }
+                                                },
+                                            }
+                                        }
+                                        // 6. Endpointing Hangover Timeout
+                                        div {
+                                            div {
+                                                style: "display: flex; justify-content: space-between;",
+                                                span { title: "How long silence must last before endpointing (finalizing) the utterance. Raise to stop mid-sentence chopping.", "Hangover Timeout (Endpointing)" }
+                                                span { style: "font-family: ui-monospace, monospace; color: #f8fafc;", "{t.hangover_silence_ms} ms" }
+                                            }
+                                            input {
+                                                r#type: "range",
+                                                min: "300",
+                                                max: "2500",
+                                                step: "50",
+                                                value: "{t.hangover_silence_ms}",
+                                                style: "width: 100%; accent-color: #38bdf8;",
+                                                oninput: move |e| {
+                                                    if let Ok(v) = e.value().parse::<u32>() {
+                                                        let mut next = t_hang.clone();
+                                                        next.hangover_silence_ms = v;
+                                                        p_hang(next, false);
+                                                    }
+                                                },
+                                            }
+                                        }
+                                        // 7. Soft-Speech AGC Max Boost
+                                        div {
+                                            div {
+                                                style: "display: flex; justify-content: space-between;",
+                                                span { title: "Maximum software gain multiplier applied to quiet speech before Whisper.", "Soft-Speech AGC Max" }
+                                                span { style: "font-family: ui-monospace, monospace; color: #f8fafc;", "{t.agc_max_gain:.1}×" }
+                                            }
+                                            input {
+                                                r#type: "range",
+                                                min: "1.0",
+                                                max: "8.0",
+                                                step: "0.5",
+                                                value: "{t.agc_max_gain:.1}",
+                                                style: "width: 100%; accent-color: #38bdf8;",
+                                                oninput: move |e| {
+                                                    if let Ok(v) = e.value().parse::<f32>() {
+                                                        let mut next = t_agc.clone();
+                                                        next.agc_max_gain = v;
+                                                        p_agc(next, false);
+                                                    }
+                                                },
+                                            }
+                                        }
+                                        // 8. Streaming Partial Stride
+                                        div {
+                                            div {
+                                                style: "display: flex; justify-content: space-between;",
+                                                span { title: "Interval between live preview decodes while speaking (0 = Off).", "Live Partial Stride" }
+                                                span { style: "font-family: ui-monospace, monospace; color: #f8fafc;", "{partial_label}" }
+                                            }
+                                            input {
+                                                r#type: "range",
+                                                min: "0",
+                                                max: "3000",
+                                                step: "200",
+                                                value: "{t.partial_stride_ms}",
+                                                style: "width: 100%; accent-color: #38bdf8;",
+                                                oninput: move |e| {
+                                                    if let Ok(v) = e.value().parse::<u32>() {
+                                                        let mut next = t_part.clone();
+                                                        next.partial_stride_ms = if v > 0 && v < 400 { 400 } else { v };
+                                                        p_part(next, false);
+                                                    }
+                                                },
+                                            }
                                         }
                                     }
-                                    // 4. Keep-Alive Hysteresis (Low threshold)
+                                    // Save / Reset actions
                                     div {
-                                        div {
-                                            style: "display: flex; justify-content: space-between;",
-                                            span { title: "Lower VAD probability that keeps an active utterance alive across softer syllables.", "Keep-Alive (Hysteresis Lo)" }
-                                            span { style: "font-family: ui-monospace, monospace; color: #f8fafc;", "{t.speech_end_threshold:.2}" }
+                                        style: "display: flex; justify-content: space-between; align-items: center; margin-top: 8px; padding-top: 6px; border-top: 1px solid rgba(148,163,184,0.16);",
+                                        button {
+                                            style: "background: rgba(16,185,129,0.25); color: #6ee7b7; border: 1px solid rgba(16,185,129,0.4); border-radius: 5px; padding: 3px 8px; font-size: 10.5px; font-weight: 600; cursor: pointer;",
+                                            onclick: move |_| p_save(t_save.clone(), true),
+                                            if *tuning_saved_notice.read() { "Saved to config.toml ✓" } else { "💾 Save to config.toml" }
                                         }
-                                        input {
-                                            r#type: "range",
-                                            min: "0.05",
-                                            max: "0.70",
-                                            step: "0.05",
-                                            value: "{t.speech_end_threshold:.2}",
-                                            style: "width: 100%; accent-color: #38bdf8;",
-                                            oninput: move |e| {
-                                                if let Ok(v) = e.value().parse::<f32>() {
-                                                    let mut next = t_end.clone();
-                                                    next.speech_end_threshold = v;
-                                                    p_end(next, false);
-                                                }
-                                            },
+                                        button {
+                                            style: "background: rgba(148,163,184,0.16); color: #cbd5e1; border: none; border-radius: 5px; padding: 3px 8px; font-size: 10.5px; cursor: pointer;",
+                                            onclick: move |_| p_reset(RuntimeAudioTuning::default(), false),
+                                            "↺ Reset Defaults"
                                         }
                                     }
-                                    // 5. Onset Debounce Frames
+                                } else {
+                                    // ── Sliding Context Window & Brain Tuning Tab ──
                                     div {
-                                        div {
-                                            style: "display: flex; justify-content: space-between;",
-                                            span { title: "Consecutive 32 ms voiced frames required before opening an utterance.", "Onset Debounce" }
-                                            span { style: "font-family: ui-monospace, monospace; color: #f8fafc;", "{t.speech_start_frames} frames ({start_ms} ms)" }
+                                        style: "display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 7px;",
+                                        button {
+                                            style: "background: rgba(148,163,184,0.18); color: #e2e8f0; border: none; border-radius: 5px; padding: 3px 6px; font-size: 10px; cursor: pointer;",
+                                            onclick: move |_| pb_bal(RuntimeBrainTuning::default(), false),
+                                            "Balanced"
                                         }
-                                        input {
-                                            r#type: "range",
-                                            min: "2",
-                                            max: "10",
-                                            step: "1",
-                                            value: "{t.speech_start_frames}",
-                                            style: "width: 100%; accent-color: #38bdf8;",
-                                            oninput: move |e| {
-                                                if let Ok(v) = e.value().parse::<u32>() {
-                                                    let mut next = t_frames.clone();
-                                                    next.speech_start_frames = v;
-                                                    p_frames(next, false);
-                                                }
-                                            },
+                                        button {
+                                            style: "background: rgba(167,139,250,0.25); color: #ddd6fe; border: none; border-radius: 5px; padding: 3px 6px; font-size: 10px; cursor: pointer;",
+                                            onclick: move |_| pb_laser(RuntimeBrainTuning::preset_laser_focus(), false),
+                                            "Laser Focus (Short)"
+                                        }
+                                        button {
+                                            style: "background: rgba(56,189,248,0.22); color: #7dd3fc; border: none; border-radius: 5px; padding: 3px 6px; font-size: 10px; cursor: pointer;",
+                                            onclick: move |_| pb_rapid(RuntimeBrainTuning::preset_rapid_live(), false),
+                                            "Rapid / Live"
+                                        }
+                                        button {
+                                            style: "background: rgba(16,185,129,0.22); color: #6ee7b7; border: none; border-radius: 5px; padding: 3px 6px; font-size: 10px; cursor: pointer;",
+                                            onclick: move |_| pb_deep(RuntimeBrainTuning::preset_deep_meeting(), false),
+                                            "Deep Meeting (Wide)"
                                         }
                                     }
-                                    // 6. Endpointing Hangover Timeout
                                     div {
+                                        style: "display: flex; flex-direction: column; gap: 6px;",
+                                        // 1. Hot Window Utterances
                                         div {
-                                            style: "display: flex; justify-content: space-between;",
-                                            span { title: "How long silence must last before endpointing (finalizing) the utterance. Raise to stop mid-sentence chopping.", "Hangover Timeout (Endpointing)" }
-                                            span { style: "font-family: ui-monospace, monospace; color: #f8fafc;", "{t.hangover_silence_ms} ms" }
+                                            div {
+                                                style: "display: flex; justify-content: space-between;",
+                                                span { title: "How many recent utterances stay verbatim in the sliding context window for interpretations.", "Hot Window Utterances" }
+                                                span { style: "font-family: ui-monospace, monospace; color: #f8fafc;", "{b.hot_window_max_utterances} utts" }
+                                            }
+                                            input {
+                                                r#type: "range",
+                                                min: "1",
+                                                max: "60",
+                                                step: "1",
+                                                value: "{b.hot_window_max_utterances}",
+                                                style: "width: 100%; accent-color: #a78bfa;",
+                                                oninput: move |e| {
+                                                    if let Ok(v) = e.value().parse::<usize>() {
+                                                        let mut next = b_utts.clone();
+                                                        next.hot_window_max_utterances = v;
+                                                        pb_utts(next, false);
+                                                    }
+                                                },
+                                            }
                                         }
-                                        input {
-                                            r#type: "range",
-                                            min: "300",
-                                            max: "2500",
-                                            step: "50",
-                                            value: "{t.hangover_silence_ms}",
-                                            style: "width: 100%; accent-color: #38bdf8;",
-                                            oninput: move |e| {
-                                                if let Ok(v) = e.value().parse::<u32>() {
-                                                    let mut next = t_hang.clone();
-                                                    next.hangover_silence_ms = v;
-                                                    p_hang(next, false);
-                                                }
-                                            },
+                                        // 2. Hot Window Time Span
+                                        div {
+                                            div {
+                                                style: "display: flex; justify-content: space-between;",
+                                                span { title: "Seconds of prior conversation kept hot before aging out into compacted cold episodes.", "Hot Window Time Span" }
+                                                span { style: "font-family: ui-monospace, monospace; color: #f8fafc;", "{b.hot_window_max_age_secs} s" }
+                                            }
+                                            input {
+                                                r#type: "range",
+                                                min: "15",
+                                                max: "600",
+                                                step: "15",
+                                                value: "{b.hot_window_max_age_secs}",
+                                                style: "width: 100%; accent-color: #a78bfa;",
+                                                oninput: move |e| {
+                                                    if let Ok(v) = e.value().parse::<u64>() {
+                                                        let mut next = b_age.clone();
+                                                        next.hot_window_max_age_secs = v;
+                                                        pb_age(next, false);
+                                                    }
+                                                },
+                                            }
+                                        }
+                                        // 3. Prompt Token Budget
+                                        div {
+                                            div {
+                                                style: "display: flex; justify-content: space-between;",
+                                                span { title: "Maximum context tokens sent to the interpretation model (always retains the most recent words).", "Prompt Token Budget" }
+                                                span { style: "font-family: ui-monospace, monospace; color: #f8fafc;", "{b.max_context_tokens} tok" }
+                                            }
+                                            input {
+                                                r#type: "range",
+                                                min: "500",
+                                                max: "8000",
+                                                step: "250",
+                                                value: "{b.max_context_tokens}",
+                                                style: "width: 100%; accent-color: #a78bfa;",
+                                                oninput: move |e| {
+                                                    if let Ok(v) = e.value().parse::<usize>() {
+                                                        let mut next = b_tok.clone();
+                                                        next.max_context_tokens = v;
+                                                        pb_tok(next, false);
+                                                    }
+                                                },
+                                            }
+                                        }
+                                        // 4. Compacted Older Episode Carry-Over
+                                        div {
+                                            div {
+                                                style: "display: flex; justify-content: space-between;",
+                                                span { title: "Number of older compacted topic summaries re-injected into new prompts (0 = no carry-over from older topics).", "Older Episode Carry-Over" }
+                                                span { style: "font-family: ui-monospace, monospace; color: #f8fafc;", "{b.recent_episode_summaries_max} episodes" }
+                                            }
+                                            input {
+                                                r#type: "range",
+                                                min: "0",
+                                                max: "8",
+                                                step: "1",
+                                                value: "{b.recent_episode_summaries_max}",
+                                                style: "width: 100%; accent-color: #a78bfa;",
+                                                oninput: move |e| {
+                                                    if let Ok(v) = e.value().parse::<usize>() {
+                                                        let mut next = b_eps.clone();
+                                                        next.recent_episode_summaries_max = v;
+                                                        pb_eps(next, false);
+                                                    }
+                                                },
+                                            }
+                                        }
+                                        // 5. Batch Quiet Pause
+                                        div {
+                                            div {
+                                                style: "display: flex; justify-content: space-between;",
+                                                span { title: "Quiet pause after speaking before triggering an ambient interpretation refresh.", "Interpretation Quiet Pause" }
+                                                span { style: "font-family: ui-monospace, monospace; color: #f8fafc;", "{b.batch_quiet_window_ms as f32 / 1000.0:.1} s" }
+                                            }
+                                            input {
+                                                r#type: "range",
+                                                min: "1000",
+                                                max: "12000",
+                                                step: "500",
+                                                value: "{b.batch_quiet_window_ms}",
+                                                style: "width: 100%; accent-color: #a78bfa;",
+                                                oninput: move |e| {
+                                                    if let Ok(v) = e.value().parse::<u64>() {
+                                                        let mut next = b_quiet.clone();
+                                                        next.batch_quiet_window_ms = v;
+                                                        pb_quiet(next, false);
+                                                    }
+                                                },
+                                            }
+                                        }
+                                        // 6. Batch Word Threshold
+                                        div {
+                                            div {
+                                                style: "display: flex; justify-content: space-between;",
+                                                span { title: "Number of spoken words that force an interpretation pass even without a pause.", "Words Before Refresh" }
+                                                span { style: "font-family: ui-monospace, monospace; color: #f8fafc;", "{b.batch_word_threshold} words" }
+                                            }
+                                            input {
+                                                r#type: "range",
+                                                min: "10",
+                                                max: "150",
+                                                step: "5",
+                                                value: "{b.batch_word_threshold}",
+                                                style: "width: 100%; accent-color: #a78bfa;",
+                                                oninput: move |e| {
+                                                    if let Ok(v) = e.value().parse::<usize>() {
+                                                        let mut next = b_words.clone();
+                                                        next.batch_word_threshold = v;
+                                                        pb_words(next, false);
+                                                    }
+                                                },
+                                            }
+                                        }
+                                        // 7. Max Batch Staleness
+                                        div {
+                                            div {
+                                                style: "display: flex; justify-content: space-between;",
+                                                span { title: "Maximum seconds buffered before forcing an interpretation refresh during steady speech.", "Max Batch Staleness" }
+                                                span { style: "font-family: ui-monospace, monospace; color: #f8fafc;", "{b.batch_max_staleness_ms / 1000} s" }
+                                            }
+                                            input {
+                                                r#type: "range",
+                                                min: "4000",
+                                                max: "45000",
+                                                step: "1000",
+                                                value: "{b.batch_max_staleness_ms}",
+                                                style: "width: 100%; accent-color: #a78bfa;",
+                                                oninput: move |e| {
+                                                    if let Ok(v) = e.value().parse::<u64>() {
+                                                        let mut next = b_stale.clone();
+                                                        next.batch_max_staleness_ms = v;
+                                                        pb_stale(next, false);
+                                                    }
+                                                },
+                                            }
+                                        }
+                                        // 8. Block Merge / Coalesce Window
+                                        div {
+                                            div {
+                                                style: "display: flex; justify-content: space-between;",
+                                                span { title: "Gap before consecutive utterances open a new timeline interpretation block instead of merging.", "Block Merge Gap" }
+                                                span { style: "font-family: ui-monospace, monospace; color: #f8fafc;", "{b.block_coalesce_window_ms as f32 / 1000.0:.1} s" }
+                                            }
+                                            input {
+                                                r#type: "range",
+                                                min: "1500",
+                                                max: "15000",
+                                                step: "500",
+                                                value: "{b.block_coalesce_window_ms}",
+                                                style: "width: 100%; accent-color: #a78bfa;",
+                                                oninput: move |e| {
+                                                    if let Ok(v) = e.value().parse::<i64>() {
+                                                        let mut next = b_coal.clone();
+                                                        next.block_coalesce_window_ms = v;
+                                                        pb_coal(next, false);
+                                                    }
+                                                },
+                                            }
+                                        }
+                                        // 9. ADHD Context Reel Anti-Flicker Interval
+                                        div {
+                                            div {
+                                                style: "display: flex; justify-content: space-between;",
+                                                span { title: "Minimum interval before the pinned bottom ADHD Context Reel can switch topics.", "ADHD Reel Hysteresis" }
+                                                span { style: "font-family: ui-monospace, monospace; color: #f8fafc;", "{b.adhd_reel_min_update_interval_ms as f32 / 1000.0:.1} s" }
+                                            }
+                                            input {
+                                                r#type: "range",
+                                                min: "1500",
+                                                max: "30000",
+                                                step: "500",
+                                                value: "{b.adhd_reel_min_update_interval_ms}",
+                                                style: "width: 100%; accent-color: #a78bfa;",
+                                                oninput: move |e| {
+                                                    if let Ok(v) = e.value().parse::<i64>() {
+                                                        let mut next = b_reel.clone();
+                                                        next.adhd_reel_min_update_interval_ms = v;
+                                                        pb_reel(next, false);
+                                                    }
+                                                },
+                                            }
+                                        }
+                                        // 10. Connector Prefetch Cooldown
+                                        div {
+                                            div {
+                                                style: "display: flex; justify-content: space-between;",
+                                                span { title: "Cooldown before re-searching Obsidian/Drive/Gmail for the same recurring topic entity.", "Search Re-Query Cooldown" }
+                                                span { style: "font-family: ui-monospace, monospace; color: #f8fafc;", "{b.prefetch_cooldown_secs} s" }
+                                            }
+                                            input {
+                                                r#type: "range",
+                                                min: "15",
+                                                max: "600",
+                                                step: "15",
+                                                value: "{b.prefetch_cooldown_secs}",
+                                                style: "width: 100%; accent-color: #a78bfa;",
+                                                oninput: move |e| {
+                                                    if let Ok(v) = e.value().parse::<u64>() {
+                                                        let mut next = b_pref.clone();
+                                                        next.prefetch_cooldown_secs = v;
+                                                        pb_pref(next, false);
+                                                    }
+                                                },
+                                            }
                                         }
                                     }
-                                    // 7. Soft-Speech AGC Max Boost
+                                    // Save / Clear Window / Reset actions
                                     div {
-                                        div {
-                                            style: "display: flex; justify-content: space-between;",
-                                            span { title: "Maximum software gain multiplier applied to quiet speech before Whisper.", "Soft-Speech AGC Max" }
-                                            span { style: "font-family: ui-monospace, monospace; color: #f8fafc;", "{t.agc_max_gain:.1}×" }
+                                        style: "display: flex; justify-content: space-between; align-items: center; gap: 4px; margin-top: 8px; padding-top: 6px; border-top: 1px solid rgba(148,163,184,0.16);",
+                                        button {
+                                            style: "background: rgba(16,185,129,0.25); color: #6ee7b7; border: 1px solid rgba(16,185,129,0.4); border-radius: 5px; padding: 3px 7px; font-size: 10px; font-weight: 600; cursor: pointer;",
+                                            onclick: move |_| pb_save(b_save.clone(), true),
+                                            if *brain_saved_notice.read() { "Saved ✓" } else { "💾 Save" }
                                         }
-                                        input {
-                                            r#type: "range",
-                                            min: "1.0",
-                                            max: "8.0",
-                                            step: "0.5",
-                                            value: "{t.agc_max_gain:.1}",
-                                            style: "width: 100%; accent-color: #38bdf8;",
-                                            oninput: move |e| {
-                                                if let Ok(v) = e.value().parse::<f32>() {
-                                                    let mut next = t_agc.clone();
-                                                    next.agc_max_gain = v;
-                                                    p_agc(next, false);
-                                                }
+                                        button {
+                                            title: "Clear active sliding window, warm entities, and older episode carry-over right now",
+                                            style: "background: rgba(245,158,11,0.22); color: #fcd34d; border: 1px solid rgba(245,158,11,0.38); border-radius: 5px; padding: 3px 7px; font-size: 10px; cursor: pointer;",
+                                            onclick: move |_| {
+                                                bus_clear_ctx.publish(MimirEvent::Ui(UiCommand::ClearContextWindow));
                                             },
+                                            "🧹 Clear Window"
                                         }
-                                    }
-                                    // 8. Streaming Partial Stride
-                                    div {
-                                        div {
-                                            style: "display: flex; justify-content: space-between;",
-                                            span { title: "Interval between live preview decodes while speaking (0 = Off).", "Live Partial Stride" }
-                                            span { style: "font-family: ui-monospace, monospace; color: #f8fafc;", "{partial_label}" }
+                                        button {
+                                            style: "background: rgba(148,163,184,0.16); color: #cbd5e1; border: none; border-radius: 5px; padding: 3px 7px; font-size: 10px; cursor: pointer;",
+                                            onclick: move |_| pb_reset(RuntimeBrainTuning::default(), false),
+                                            "↺ Reset"
                                         }
-                                        input {
-                                            r#type: "range",
-                                            min: "0",
-                                            max: "3000",
-                                            step: "200",
-                                            value: "{t.partial_stride_ms}",
-                                            style: "width: 100%; accent-color: #38bdf8;",
-                                            oninput: move |e| {
-                                                if let Ok(v) = e.value().parse::<u32>() {
-                                                    let mut next = t_part.clone();
-                                                    next.partial_stride_ms = if v > 0 && v < 400 { 400 } else { v };
-                                                    p_part(next, false);
-                                                }
-                                            },
-                                        }
-                                    }
-                                }
-                                // Save / Reset actions
-                                div {
-                                    style: "display: flex; justify-content: space-between; align-items: center; margin-top: 8px; padding-top: 6px; border-top: 1px solid rgba(148,163,184,0.16);",
-                                    button {
-                                        style: "background: rgba(16,185,129,0.25); color: #6ee7b7; border: 1px solid rgba(16,185,129,0.4); border-radius: 5px; padding: 3px 8px; font-size: 10.5px; font-weight: 600; cursor: pointer;",
-                                        onclick: move |_| p_save(t_save.clone(), true),
-                                        if *tuning_saved_notice.read() { "Saved to config.toml ✓" } else { "💾 Save to config.toml" }
-                                    }
-                                    button {
-                                        style: "background: rgba(148,163,184,0.16); color: #cbd5e1; border: none; border-radius: 5px; padding: 3px 8px; font-size: 10.5px; cursor: pointer;",
-                                        onclick: move |_| p_reset(RuntimeAudioTuning::default(), false),
-                                        "↺ Reset Defaults"
                                     }
                                 }
                             }
@@ -2689,9 +3048,16 @@ mod tests {
 
         let snap = UiSnapshot {
             audio_tuning: RuntimeAudioTuning::preset_long_thoughts(),
+            brain_tuning: RuntimeBrainTuning::preset_deep_meeting(),
             ..UiSnapshot::default()
         };
         hud.hydrate_from_snapshot(&snap);
         assert_eq!(hud.audio_tuning, RuntimeAudioTuning::preset_long_thoughts());
+        assert_eq!(hud.brain_tuning, RuntimeBrainTuning::preset_deep_meeting());
+
+        hud.apply_event(MimirEvent::BrainTuningUpdated(
+            RuntimeBrainTuning::preset_laser_focus(),
+        ));
+        assert_eq!(hud.brain_tuning, RuntimeBrainTuning::preset_laser_focus());
     }
 }
