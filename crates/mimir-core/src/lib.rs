@@ -15,7 +15,7 @@ pub mod traits;
 
 pub use build_info::{current_build_info, BuildInfo};
 pub use bus::EventBus;
-pub use config::{MimirConfig, RuntimeAudioTuning};
+pub use config::{MimirConfig, RuntimeAudioTuning, RuntimeBrainTuning};
 pub use events::*;
 pub use guard_types::{GuardVerdict, GuardedText, RedactionKind};
 pub use ids::*;

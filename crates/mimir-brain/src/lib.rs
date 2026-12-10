@@ -12,7 +12,7 @@ pub use block_summary::{
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
-use mimir_core::config::BrainConfig;
+use mimir_core::config::{BrainConfig, RuntimeBrainTuning};
 use mimir_core::{
     AddressingClass, AdhdContextReel, BlockRefinementState, BrainEvent, ContextConnector,
     ContextItem, ContextMode, ContextQuery, EventBus, EventId, GuardedText, InteractionId,
@@ -318,7 +318,24 @@ impl LlmProvider for LocalHeuristicLlmProvider {
                 .map(|l| l.trim_start_matches("[UTT]").trim())
                 .collect();
             let last_line = utt_lines.last().copied().unwrap_or("Listening quietly");
-            let entities = extract_capitalized_entities(last_line);
+            // Collect entities across the active sliding context window (newest
+            // utterances prioritized, deduplicated, capped at 5) so narrowing or
+            // widening the window visibly changes which prior conversation context
+            // carries into offline heuristic interpretations as well.
+            let mut entities: Vec<String> = Vec::new();
+            for line in utt_lines.iter().rev() {
+                for ent in extract_capitalized_entities(line) {
+                    if !entities.iter().any(|e| e.eq_ignore_ascii_case(&ent)) {
+                        entities.push(ent);
+                        if entities.len() >= 5 {
+                            break;
+                        }
+                    }
+                }
+                if entities.len() >= 5 {
+                    break;
+                }
+            }
             let right_now = truncate_words(last_line, 12);
             let open_loop = if last_line.contains('?') {
                 vec![truncate_words(last_line, 10)]
@@ -387,6 +404,7 @@ pub struct CompactedEpisode {
 }
 
 struct BrainMutableState {
+    tuning: RuntimeBrainTuning,
     hot_window: VecDeque<WindowUtterance>,
     warm_window: WarmWindowState,
     adhd_reel: AdhdContextReel,
@@ -412,7 +430,6 @@ const MAX_CONCURRENT_BACKGROUND_PREFETCHES: usize = 2;
 
 /// Core sliding-window, event-driven batching, and ADHD Context Reel engine (`SPEC-04`).
 pub struct SlidingWindowBrain {
-    cfg: BrainConfig,
     router: Arc<LlmRouter>,
     skill_runner: Arc<SkillRunner>,
     connectors: Vec<Arc<dyn ContextConnector>>,
@@ -433,8 +450,20 @@ impl SlidingWindowBrain {
         guard: Arc<SpeechGuard>,
         bus: EventBus,
     ) -> Self {
+        let initial_tuning = RuntimeBrainTuning {
+            hot_window_max_utterances: cfg.max_hot_window_utterances,
+            hot_window_max_age_secs: cfg.hot_window_max_age_secs,
+            max_context_tokens: cfg.max_context_tokens,
+            recent_episode_summaries_max: cfg.recent_episode_summaries_max,
+            batch_quiet_window_ms: cfg.batch_quiet_window_ms,
+            batch_word_threshold: cfg.batch_word_threshold,
+            batch_max_staleness_ms: cfg.batch_max_staleness_ms,
+            block_coalesce_window_ms: cfg.block_coalesce_window_ms,
+            adhd_reel_min_update_interval_ms: cfg.adhd_reel_min_update_interval_ms,
+            prefetch_cooldown_secs: cfg.prefetch_cooldown_secs,
+        }
+        .sanitized();
         Self {
-            cfg,
             router,
             skill_runner,
             connectors,
@@ -446,6 +475,7 @@ impl SlidingWindowBrain {
                 MAX_CONCURRENT_BACKGROUND_PREFETCHES,
             )),
             state: Mutex::new(BrainMutableState {
+                tuning: initial_tuning,
                 hot_window: VecDeque::new(),
                 warm_window: WarmWindowState::default(),
                 adhd_reel: AdhdContextReel::default(),
@@ -506,6 +536,65 @@ impl SlidingWindowBrain {
             .last_prompt_token_estimate
     }
 
+    /// Number of utterances currently retained in the hot sliding window.
+    pub fn hot_window_len(&self) -> usize {
+        self.state.lock().expect("brain lock").hot_window.len()
+    }
+
+    /// Current active runtime sliding-window & brain tuning snapshot.
+    pub fn current_tuning(&self) -> RuntimeBrainTuning {
+        self.state.lock().expect("brain lock").tuning.clone()
+    }
+
+    /// Live-applies updated sliding context window, episode carry-over,
+    /// batching, block-coalescing, ADHD reel, and prefetch cooldown parameters
+    /// without restarting (`SPEC-04`, `SPEC-07`). Immediately trims the hot
+    /// window and episode carry-over to the new bounds.
+    pub fn apply_runtime_tuning(&self, tuning: &RuntimeBrainTuning, now_ms: i64) {
+        let clean = tuning.sanitized();
+        let evicted = {
+            let mut st = self.state.lock().expect("brain lock");
+            st.tuning = clean;
+            let ep = self.enforce_sliding_window_bounds(&mut st, now_ms);
+            let max_eps = st.tuning.recent_episode_summaries_max;
+            while st.recent_episode_summaries.len() > max_eps {
+                st.recent_episode_summaries.pop_front();
+            }
+            ep
+        };
+        if let Some(episode) = evicted {
+            self.persist_episode(&episode);
+        }
+    }
+
+    /// Clears the live hot sliding window, warm topic/entity state, pending
+    /// batch, prefetch deduplication cache, and carried-over episodes so fresh
+    /// speech starts with an uninfluenced context slate.
+    pub fn clear_context_window(&self, now_ms: i64) {
+        {
+            let mut st = self.state.lock().expect("brain lock");
+            st.hot_window.clear();
+            st.warm_window = WarmWindowState::default();
+            st.recent_episode_summaries.clear();
+            st.pending_utterance_ids.clear();
+            st.pending_words = 0;
+            st.first_buffered_at_ms = None;
+            st.last_speech_at_ms = None;
+            st.last_prompt_token_estimate = 0;
+            st.prefetch_cooldowns.clear();
+            st.active_block = None;
+        }
+        self.bus
+            .publish(MimirEvent::Brain(BrainEvent::InterpretationNote {
+                id: EventId::new(),
+                timestamp_ms: now_ms,
+                utterance_ids: Vec::new(),
+                summary: "Sliding context window cleared — fresh conversation slate".to_string(),
+                extracted_entities: Vec::new(),
+                triggered_searches: Vec::new(),
+            }));
+    }
+
     /// Ingests a finalized guarded utterance, immediately routing `DirectToMimir` (`0 ms` delay)
     /// or accumulating ambient speech in the event-driven batcher (`AC-012`, `AC-013`).
     #[allow(clippy::too_many_arguments)]
@@ -559,8 +648,8 @@ impl SlidingWindowBrain {
                 st.last_speech_at_ms = Some(now_ms);
                 let first = *st.first_buffered_at_ms.get_or_insert(now_ms);
                 let staleness_exceeded =
-                    (now_ms - first).max(0) as u64 >= self.cfg.batch_max_staleness_ms;
-                let words_exceeded = st.pending_words >= self.cfg.batch_word_threshold;
+                    (now_ms - first).max(0) as u64 >= st.tuning.batch_max_staleness_ms;
+                let words_exceeded = st.pending_words >= st.tuning.batch_word_threshold;
                 words_exceeded || staleness_exceeded
             };
             (should_flush, evicted_episode, block_events)
@@ -603,7 +692,7 @@ impl SlidingWindowBrain {
             if st.pending_utterance_ids.is_empty() {
                 false
             } else if let Some(last) = st.last_speech_at_ms {
-                (now_ms - last).max(0) as u64 >= self.cfg.batch_quiet_window_ms
+                (now_ms - last).max(0) as u64 >= st.tuning.batch_quiet_window_ms
             } else {
                 true
             }
@@ -638,7 +727,7 @@ impl SlidingWindowBrain {
             st.pending_words = 0;
             st.first_buffered_at_ms = None;
 
-            let prompt = build_bounded_ambient_prompt(&st, ctx, skills, self.cfg.max_context_tokens);
+            let prompt = build_bounded_ambient_prompt(&st, ctx, skills, st.tuning.max_context_tokens);
             let est = (prompt.len() / 4).max(1);
             st.last_prompt_token_estimate = est;
             (ids, prompt, est)
@@ -689,7 +778,7 @@ impl SlidingWindowBrain {
                     st.warm_window.active_entities.push(ent.clone());
                 }
                 let norm = ent.to_ascii_lowercase();
-                let cooldown_ms = 300_000i64; // 5-minute deduplication cache (`AC-017`)
+                let cooldown_ms = (st.tuning.prefetch_cooldown_secs as i64) * 1_000;
                 let allow = st
                     .prefetch_cooldowns
                     .get(&norm)
@@ -706,7 +795,7 @@ impl SlidingWindowBrain {
             let elapsed_since_reel = now_ms - st.adhd_reel.updated_at_ms;
             let hysteresis_ok = force_reel_update
                 || st.adhd_reel.revision == 0
-                || elapsed_since_reel >= self.cfg.adhd_reel_min_update_interval_ms;
+                || elapsed_since_reel >= st.tuning.adhd_reel_min_update_interval_ms;
             // Normalized similarity dedup: whitespace/case/punctuation-only topic
             // deltas are NOT material changes (`SPEC-04` §6 anti-flicker).
             let topic_materially_changed = normalize_reel_text(&new_topic)
@@ -846,7 +935,7 @@ impl SlidingWindowBrain {
         let interaction_id = InteractionId::new();
         let prompt = {
             let mut st = self.state.lock().expect("brain lock");
-            let p = build_bounded_ambient_prompt(&st, ctx, &[], self.cfg.max_context_tokens);
+            let p = build_bounded_ambient_prompt(&st, ctx, &[], st.tuning.max_context_tokens);
             st.last_prompt_token_estimate = (p.len() / 4).max(1);
             format!("{p}\n\n[DIRECT_REQUEST] {}", guarded_text.as_str())
         };
@@ -893,10 +982,11 @@ impl SlidingWindowBrain {
     ) -> Vec<BrainEvent> {
         let mode_key = block_mode_key(addressing, ctx);
         let mut events = Vec::new();
+        let coalesce_window_ms = st.tuning.block_coalesce_window_ms;
         let coalesces = st
             .active_block
             .as_ref()
-            .map(|b| b.should_coalesce(&mode_key, now_ms))
+            .map(|b| b.should_coalesce_with_window(&mode_key, now_ms, coalesce_window_ms))
             .unwrap_or(false);
 
         if coalesces {
@@ -927,8 +1017,9 @@ impl SlidingWindowBrain {
     /// elapsed with no further speech. Emits no LLM call (`AC-012`).
     fn settle_active_block(&self, now_ms: i64) -> Option<BrainEvent> {
         let mut st = self.state.lock().expect("brain lock");
+        let coalesce_window_ms = st.tuning.block_coalesce_window_ms;
         let block = st.active_block.as_mut()?;
-        if now_ms - block.last_ended_ms < BLOCK_COALESCE_WINDOW_MS {
+        if now_ms - block.last_ended_ms < coalesce_window_ms {
             return None;
         }
         if block.settle() {
@@ -957,21 +1048,23 @@ impl SlidingWindowBrain {
         st: &mut BrainMutableState,
         now_ms: i64,
     ) -> Option<CompactedEpisode> {
-        let max_utts = self.cfg.max_hot_window_utterances.max(5);
+        let max_utts = st.tuning.hot_window_max_utterances.clamp(1, 60);
+        let max_age_ms = (st.tuning.hot_window_max_age_secs as i64) * 1_000;
+        let min_keep_by_age = max_utts.min(3);
         let mut evicted: Vec<WindowUtterance> = Vec::new();
         while st.hot_window.len() > max_utts {
             if let Some(u) = st.hot_window.pop_front() {
                 evicted.push(u);
             }
         }
-        // Evict utterances older than 120 seconds when window has > 3 entries (`SPEC-04` §4).
-        while st.hot_window.len() > 3 {
+        // Evict utterances older than the configured age horizon (`SPEC-04` §4).
+        while st.hot_window.len() > min_keep_by_age {
             let front_ts = st
                 .hot_window
                 .front()
                 .map(|u| u.timestamp_ms)
                 .unwrap_or(now_ms);
-            if now_ms - front_ts > 120_000 {
+            if now_ms - front_ts > max_age_ms {
                 if let Some(u) = st.hot_window.pop_front() {
                     evicted.push(u);
                 }
@@ -980,7 +1073,7 @@ impl SlidingWindowBrain {
             break;
         }
         // Enforce strict token ceiling (`AC-014`).
-        let hot_budget = self.cfg.max_context_tokens.saturating_sub(700).max(400);
+        let hot_budget = st.tuning.max_context_tokens.saturating_sub(700).max(200);
         while st
             .hot_window
             .iter()
@@ -1046,9 +1139,17 @@ impl SlidingWindowBrain {
         entities.truncate(8);
 
         let summary = self.guard.sanitize_outbound(&summary_text);
-        st.recent_episode_summaries.push_back(summary.clone());
-        while st.recent_episode_summaries.len() > MAX_RECENT_EPISODE_SUMMARIES {
-            st.recent_episode_summaries.pop_front();
+        let max_eps = st
+            .tuning
+            .recent_episode_summaries_max
+            .min(MAX_RECENT_EPISODE_SUMMARIES.max(8));
+        if max_eps > 0 {
+            st.recent_episode_summaries.push_back(summary.clone());
+            while st.recent_episode_summaries.len() > max_eps {
+                st.recent_episode_summaries.pop_front();
+            }
+        } else {
+            st.recent_episode_summaries.clear();
         }
 
         Some(CompactedEpisode {
@@ -1157,15 +1258,12 @@ fn build_bounded_ambient_prompt(
         "[CTX] mode={:?} granola={} prev_topic=\"{}\"\n",
         ctx.mode, ctx.granola_active, st.adhd_reel.right_now
     ));
-    if !st.recent_episode_summaries.is_empty() {
+    let max_eps = st.tuning.recent_episode_summaries_max;
+    if max_eps > 0 && !st.recent_episode_summaries.is_empty() {
         // Recent compacted cold-horizon episodes keep evicted context reachable
         // at constant prompt cost (`SPEC-04` §4, `REQ-BRN-06`).
         out.push_str("[EPISODES] ");
-        for ep in st
-            .recent_episode_summaries
-            .iter()
-            .take(MAX_RECENT_EPISODE_SUMMARIES)
-        {
+        for ep in st.recent_episode_summaries.iter().rev().take(max_eps).rev() {
             out.push_str(&format!("\"{}\"; ", ep.as_str()));
         }
         out.push('\n');
@@ -1177,11 +1275,20 @@ fn build_bounded_ambient_prompt(
         }
         out.push('\n');
     }
-    for u in &st.hot_window {
+    // Keep the MOST RECENT suffix of the hot window that fits within `max_chars`
+    // (then emit in chronological order) so tighter token budgets always retain
+    // the latest words spoken instead of dropping them.
+    let mut selected_lines: Vec<String> = Vec::new();
+    let mut used = out.len();
+    for u in st.hot_window.iter().rev() {
         let line = format!("[UTT] {}: {}\n", u.speaker_tag, u.text.as_str());
-        if out.len() + line.len() > max_chars {
+        if used + line.len() > max_chars && !selected_lines.is_empty() {
             break;
         }
+        used += line.len();
+        selected_lines.push(line);
+    }
+    for line in selected_lines.into_iter().rev() {
         out.push_str(&line);
     }
     out
@@ -1797,6 +1904,72 @@ mod tests {
             }
         }
         assert!(found, "background prefetch must still surface context items asynchronously");
+    }
+
+    #[tokio::test]
+    async fn runtime_brain_tuning_resizes_sliding_window_and_clears_live() {
+        let store = MimirStore::open_in_memory().unwrap();
+        let bus = EventBus::default();
+        let guard = Arc::new(SpeechGuard::default());
+        let registry = Arc::new(mimir_skills::SkillRegistry::new());
+        let gate = Arc::new(mimir_actions::PolicyGate::new(
+            mimir_core::config::ActionsConfig::default(),
+            Arc::new(RecordingActionExecutor::default()),
+            store.clone(),
+            bus.clone(),
+        ));
+        let runner = Arc::new(SkillRunner::new(
+            registry,
+            gate,
+            Vec::new(),
+            guard.clone(),
+            bus.clone(),
+        ));
+        let router = Arc::new(LlmRouter::new(
+            Arc::new(LocalHeuristicLlmProvider),
+            Arc::new(LocalHeuristicLlmProvider),
+        ));
+        let brain = SlidingWindowBrain::new(
+            BrainConfig::default(),
+            router,
+            runner,
+            Vec::new(),
+            guard.clone(),
+            bus.clone(),
+        );
+        let ctx = SituationalContext::default();
+
+        // Ingest 8 utterances spaced 2s apart under default 25-utterance window.
+        for i in 1..=8 {
+            let text = guard.sanitize_outbound(&format!("Topic {i} note about Project{i}"));
+            brain
+                .ingest_utterance(
+                    UtteranceId::new(),
+                    text,
+                    false,
+                    AddressingClass::SoloSpeech,
+                    60,
+                    &ctx,
+                    &[],
+                    i * 2_000,
+                )
+                .await
+                .unwrap();
+        }
+        assert_eq!(brain.hot_window_len(), 8);
+
+        // Shrink sliding window live to Laser Focus (4 utts, 0 carried-over episodes).
+        brain.apply_runtime_tuning(&RuntimeBrainTuning::preset_laser_focus(), 16_000);
+        assert_eq!(brain.hot_window_len(), 4);
+        assert!(
+            brain.recent_episode_summaries().is_empty(),
+            "recent_episode_summaries_max=0 must clear episode carry-over"
+        );
+
+        // Clearing the context window empties hot/warm/episode state immediately.
+        brain.clear_context_window(17_000);
+        assert_eq!(brain.hot_window_len(), 0);
+        assert!(brain.warm_window_snapshot().active_entities.is_empty());
     }
 }
 

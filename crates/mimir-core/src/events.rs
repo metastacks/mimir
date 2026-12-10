@@ -1,4 +1,4 @@
-use crate::config::RuntimeAudioTuning;
+use crate::config::{RuntimeAudioTuning, RuntimeBrainTuning};
 use crate::guard_types::{GuardedText, RedactionKind};
 use crate::ids::{EventId, InteractionId, PromptId, SessionId, UtteranceId};
 use serde::{Deserialize, Serialize};
@@ -493,6 +493,16 @@ pub enum UiCommand {
         tuning: RuntimeAudioTuning,
         persist: bool,
     },
+    /// Live-update sliding context window, episode carry-over, batching, block
+    /// coalescing, and ADHD reel parameters in `mimird` without restarting;
+    /// when `persist` is `true`, also saves to `config.toml`.
+    UpdateBrainTuning {
+        tuning: RuntimeBrainTuning,
+        persist: bool,
+    },
+    /// Immediately flush the hot sliding window, warm topic/entities, and
+    /// carried-over compacted episodes so fresh speech starts with a clean slate.
+    ClearContextWindow,
     SubmitTextPrompt { raw_text: String },
     ResolveUserPrompt {
         prompt_id: PromptId,
@@ -570,6 +580,9 @@ pub struct UiSnapshot {
     /// Active runtime audio/VAD/STT tuning parameters (hydrated across reconnects).
     #[serde(default)]
     pub audio_tuning: RuntimeAudioTuning,
+    /// Active runtime sliding context window & brain tuning parameters (hydrated across reconnects).
+    #[serde(default)]
+    pub brain_tuning: RuntimeBrainTuning,
 }
 
 impl Default for UiSnapshot {
@@ -591,6 +604,7 @@ impl Default for UiSnapshot {
             shield_notices: Vec::new(),
             active_prompt: None,
             audio_tuning: RuntimeAudioTuning::default(),
+            brain_tuning: RuntimeBrainTuning::default(),
         }
     }
 }
@@ -611,6 +625,8 @@ pub enum MimirEvent {
     MenuBarChanged(MenuBarState),
     /// Emitted by `mimird` whenever live audio/VAD/STT tuning parameters are loaded or updated.
     AudioTuningUpdated(RuntimeAudioTuning),
+    /// Emitted by `mimird` whenever live sliding-window & brain tuning parameters are loaded or updated.
+    BrainTuningUpdated(RuntimeBrainTuning),
     Ui(UiCommand),
 }
 

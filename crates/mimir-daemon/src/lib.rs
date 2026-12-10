@@ -382,6 +382,8 @@ pub fn run(options: DaemonOptions) -> Result<()> {
         let initial_tuning = cfg.runtime_audio_tuning();
         stt.apply_runtime_tuning(&initial_tuning);
         bus.publish(MimirEvent::AudioTuningUpdated(initial_tuning.clone()));
+        let initial_brain_tuning = cfg.runtime_brain_tuning();
+        bus.publish(MimirEvent::BrainTuningUpdated(initial_brain_tuning));
 
         // Auto-download & hot-swap Apple Metal Whisper model on first run (`AC-007`).
         if !cached_whisper_path.is_file() {
@@ -617,6 +619,37 @@ pub fn run(options: DaemonOptions) -> Result<()> {
                                     );
                                 }
                             }
+                        }
+                        UiCommand::UpdateBrainTuning { tuning, persist } => {
+                            let clean = tuning.sanitized();
+                            brain_direct.apply_runtime_tuning(&clean, now);
+                            cfg_live.apply_runtime_brain_tuning(&clean);
+                            bus_sim.publish(MimirEvent::BrainTuningUpdated(clean.clone()));
+                            tracing::info!(
+                                hot_utts = clean.hot_window_max_utterances,
+                                hot_age_s = clean.hot_window_max_age_secs,
+                                max_tokens = clean.max_context_tokens,
+                                max_episodes = clean.recent_episode_summaries_max,
+                                quiet_ms = clean.batch_quiet_window_ms,
+                                word_thr = clean.batch_word_threshold,
+                                coalesce_ms = clean.block_coalesce_window_ms,
+                                reel_ms = clean.adhd_reel_min_update_interval_ms,
+                                prefetch_s = clean.prefetch_cooldown_secs,
+                                persist,
+                                "Applied runtime sliding-window & brain tuning"
+                            );
+                            if persist {
+                                if let Err(err) = cfg_live.save(&cfg_save_path) {
+                                    tracing::warn!(
+                                        "Failed persisting brain tuning to {}: {err}",
+                                        cfg_save_path.display()
+                                    );
+                                }
+                            }
+                        }
+                        UiCommand::ClearContextWindow => {
+                            brain_direct.clear_context_window(now);
+                            tracing::info!("Cleared sliding context window via UI command");
                         }
                         UiCommand::OpenContextTarget(target) => match target {
                             OpenTarget::Url(url) | OpenTarget::AppDeepLink(url) => {
