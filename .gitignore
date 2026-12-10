@@ -9,5 +9,6 @@ mimir.db*
 .env
 .env.*
 macos/build/
+macos/.build-number
 macos/icons/AppIcon.iconset/
 macos/icons/AppIcon.icns

@@ -44,6 +44,18 @@ pub struct SkillPillRow {
     pub summary: String,
 }
 
+/// Returns the compact localized version + build + timestamp label shown beside
+/// the macOS menu bar icon (`SPEC-07`), e.g. `"v1.1.0+76 · Dec 9 8:35 PM"`.
+pub fn menubar_build_label() -> String {
+    mimir_core::current_build_info().menubar_label()
+}
+
+/// Returns the localized version + build + timestamp label shown in the HUD
+/// header (`SPEC-07`), e.g. `"v1.1.0+76 · Dec 9, 2026 8:35 PM"`.
+pub fn hud_build_label() -> String {
+    mimir_core::current_build_info().hud_label()
+}
+
 /// Testable reactive UI model enforcing partial-to-final continuity (`AC-024`),
 /// pinned ADHD Context Reel state, visibility gating (`AC-026`), and the v1.1
 /// Option D Timeline Rail with Tinted Inset running summaries, Soft De-Blur
@@ -1016,13 +1028,18 @@ fn MimirHudApp() -> Element {
         let initial_state = hud.read().menu_bar_state;
         let win_init = win.clone();
         move || {
+            let build = mimir_core::current_build_info();
             let menu = Menu::new();
+            let build_item = MenuItem::with_id("build_info", build.full_label(), false, None);
+            let build_sep = PredefinedMenuItem::separator();
             let toggle_item = MenuItem::with_id("toggle_hud", "Show / Hide Mimir HUD", true, None);
             let pause_item = MenuItem::with_id("toggle_pause", "Pause / Resume Mic", true, None);
             let mini_item = MenuItem::with_id("toggle_mini", "Toggle Mini ADHD Reel", true, None);
             let sep_item = PredefinedMenuItem::separator();
             let quit_item = MenuItem::with_id("quit_mimir", "Quit Mimir", true, None);
             let _ = menu.append_items(&[
+                &build_item,
+                &build_sep,
                 &toggle_item,
                 &pause_item,
                 &mini_item,
@@ -1030,13 +1047,26 @@ fn MimirHudApp() -> Element {
                 &quit_item,
             ]);
             let tray = init_tray_icon(menu.clone(), Some(build_menubar_rgba_icon(initial_state)));
+            // Display localized running build version & timestamp directly in the menu bar
+            // and full git/build metadata in the tray hover tooltip (`SPEC-07`).
+            tray.set_title(Some(build.menubar_label()));
+            let _ = tray.set_tooltip(Some(build.full_label()));
             // Dioxus defaults `with_menu_on_left_click(false)`; explicitly enable it on macOS
             // so left-clicking the menu bar icon always opens Show/Hide HUD & Quit Mimir.
             tray.set_show_menu_on_left_click(true);
             if start_pinned {
                 show_and_activate_hud(&win_init, full_width);
             }
-            (menu, toggle_item, pause_item, mini_item, sep_item, quit_item)
+            (
+                menu,
+                build_item,
+                build_sep,
+                toggle_item,
+                pause_item,
+                mini_item,
+                sep_item,
+                quit_item,
+            )
         }
     });
 
@@ -1196,6 +1226,9 @@ fn MimirHudApp() -> Element {
     });
 
     let snap = hud.read().clone();
+    let build_info = mimir_core::current_build_info();
+    let build_hud_text = build_info.hud_label();
+    let build_full_tooltip = build_info.full_label();
     let meet_badge = match (snap.context.mode, snap.context.mute_state) {
         (ContextMode::InMeetingMuted, _) => ("Meet · MUTED", "#f59e0b"),
         (ContextMode::InMeetingUnmuted, MuteState::Unmuted) => ("Meet · LIVE", "#10b981"),
@@ -1295,7 +1328,7 @@ fn MimirHudApp() -> Element {
                             onclick: move |_| {
                                 let next = !hud.read().mini_mode;
                                 hud.write().mini_mode = next;
-                                let h = if next { 145.0 } else { f64::from(full_height) };
+                                let h = if next { 162.0 } else { f64::from(full_height) };
                                 win_mini.window.set_inner_size(LogicalSize::new(f64::from(full_width), h));
                                 bus_mini.publish(MimirEvent::Ui(UiCommand::SetVisibility { open: true, mini_mode: next }));
                             },
@@ -1353,6 +1386,23 @@ fn MimirHudApp() -> Element {
                             },
                             "✕ Quit"
                         }
+                    }
+                }
+
+                // Localized running build timestamp & incremental version strip (`SPEC-07`)
+                div {
+                    title: "{build_full_tooltip}",
+                    style: "display: flex; align-items: center; justify-content: space-between; margin-top: 4px; \
+                            font-size: 10px; color: #94a3b8; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; \
+                            font-variant-numeric: tabular-nums; user-select: text;",
+                    span {
+                        style: "padding: 1px 6px; border-radius: 999px; background: rgba(15, 23, 42, 0.55); \
+                                border: 1px solid rgba(148, 163, 184, 0.2); color: #cbd5e1;",
+                        "{build_hud_text}"
+                    }
+                    span {
+                        style: "color: #64748b;",
+                        "rev {build_info.git_sha}"
                     }
                 }
 
@@ -2262,6 +2312,23 @@ mod tests {
                 .first()
                 .map(|r| r.streamed_text.as_str()),
             Some("Next meeting is at 2 PM.")
+        );
+    }
+
+    #[test]
+    fn menubar_and_hud_build_labels_include_incremental_version_and_time() {
+        let info = mimir_core::current_build_info();
+        let menubar = menubar_build_label();
+        let hud = hud_build_label();
+        assert!(menubar.contains(&info.version_tag()), "menubar={menubar}");
+        assert!(hud.contains(&info.version_tag()), "hud={hud}");
+        assert!(
+            menubar.contains('·'),
+            "menubar should separate version and local time: {menubar}"
+        );
+        assert!(
+            hud.contains('·'),
+            "hud should separate version and local time: {hud}"
         );
     }
 }

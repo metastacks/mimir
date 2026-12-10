@@ -58,9 +58,13 @@ fn main() -> Result<()> {
         .init();
 
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--version" || a == "-V") {
+        println!("{}", mimir_core::current_build_info().full_label());
+        return Ok(());
+    }
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!(
-            "Mimir — Ambient Apple Silicon Menu Bar Audio & Context Companion (v1.1 split client)\n\n\
+            "{}\n\n\
              Usage:\n  \
                mimir                        Launch the tray/HUD client (attaching to mimird)\n  \
                mimir --open                 Launch with the top-right Popover HUD open & pinned\n  \
@@ -72,7 +76,9 @@ fn main() -> Result<()> {
                mimir --uninstall-daemon     Remove the io.mimir.daemon daemon LaunchAgent\n  \
                mimir --doctor               Run live diagnostics across mic, STT, gws, Obsidian, slmrs, and guard\n  \
                mimir --download-model       Download local Apple Metal STT model (ggml-base.en.bin)\n  \
-               mimir --headless-check       Fast non-GUI client smoke check"
+               mimir --version              Print running build version, build number, and localized build timestamp\n  \
+               mimir --headless-check       Fast non-GUI client smoke check",
+            mimir_core::current_build_info().full_label()
         );
         return Ok(());
     }
