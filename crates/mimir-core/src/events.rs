@@ -283,6 +283,14 @@ pub struct ConversationState {
     pub candidate_confirmations: u32,
     /// Current stability phase of `long_term_theme`.
     pub theme_stability: ThemeStability,
+    /// Structured conversational intent (e.g. `"debugging"`, `"planning"`, `"deciding"`, `"brainstorming"`, `"question"`, `"casual_aside"`).
+    pub conversation_intent: String,
+    /// One-sentence abstracted takeaway of what changed, was decided, or is blocked.
+    pub key_insight: String,
+    /// Model/provider ID that produced the latest state update (e.g. `"gemini-2.5-flash"`, `"ollama:llama3.2:3b"`, `"local-heuristic"`).
+    pub active_provider: String,
+    /// System-1 cosine similarity (0..=100 percent) between latest speech and anchored long-term theme centroid (when embedding drift is active).
+    pub theme_similarity_pct: Option<u8>,
     /// Monotonic revision counter bumped on every conversation-state update.
     pub revision: u64,
     /// Timestamp (ms) when `short_term_topic` last changed.
@@ -303,6 +311,10 @@ impl Default for ConversationState {
             candidate_theme: None,
             candidate_confirmations: 0,
             theme_stability: ThemeStability::Idle,
+            conversation_intent: String::new(),
+            key_insight: String::new(),
+            active_provider: String::new(),
+            theme_similarity_pct: None,
             revision: 0,
             short_term_updated_at_ms: 0,
             long_term_updated_at_ms: 0,
@@ -514,7 +526,7 @@ pub enum BrainEvent {
     AdhdReelUpdated(AdhdContextReel),
     /// Dual-horizon conversation state update: immediate short-term topic +
     /// hysteresis-stabilized long-term overarching theme (`SPEC-04`, `SPEC-07`).
-    ConversationStateUpdated(ConversationState),
+    ConversationStateUpdated(Box<ConversationState>),
     ContextItemsSurfaced {
         topic: String,
         /// v1.1 (`REQ-BRN-08`): Chronological block anchor — the utterances whose

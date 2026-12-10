@@ -203,7 +203,7 @@ impl SnapshotReducer {
                 *changed = true;
             }
             BrainEvent::ConversationStateUpdated(state) => {
-                self.snapshot.conversation_state = state.clone();
+                self.snapshot.conversation_state = (**state).clone();
                 *changed = true;
             }
             BrainEvent::InterpretationNote { summary, .. } => {

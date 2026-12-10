@@ -37,7 +37,10 @@ use mimir_audio::{
     list_hardware_input_devices, start_lock_free_mic_stream, DeviceSelector, EnergySpectralVad,
     LiveMicCaptureHandle, SpeechSegmentPipeline, StreamingResampler,
 };
-use mimir_brain::{GeminiLlmProvider, LlmRouter, LocalHeuristicLlmProvider, SlidingWindowBrain};
+use mimir_brain::{
+    GeminiLlmProvider, LlmRouter, LocalHeuristicLlmProvider, OllamaEmbeddingProvider,
+    OllamaLlmProvider, SlidingWindowBrain,
+};
 use mimir_connectors::{
     load_plugin_descriptors_dir, CliStructuredConnector, GoogleWorkspaceCrateConnector,
     LiveGwsHttpTransport, McpStreamableHttpConnector, ObsidianVaultConnector,
@@ -265,20 +268,45 @@ pub fn run(options: DaemonOptions) -> Result<()> {
     let probes: Vec<Arc<dyn ContextProbe>> = vec![Arc::new(meet_probe.clone())];
     let context_engine = Arc::new(ContextEngine::new(probes, bus.clone()));
 
-    let fast_llm: Arc<dyn mimir_core::LlmProvider> = if cfg.brain.fast_provider == "heuristic-local"
-    {
-        Arc::new(LocalHeuristicLlmProvider)
-    } else {
-        Arc::new(GeminiLlmProvider::new(cfg.brain.gemini_fast_model.clone()))
+    let ollama_structured = Arc::new(
+        OllamaLlmProvider::new(
+            cfg.brain.ollama_endpoint.clone(),
+            cfg.brain.ollama_model.clone(),
+        )
+        .with_json_schema(OllamaLlmProvider::ambient_state_json_schema()),
+    );
+    let fast_llm: Arc<dyn mimir_core::LlmProvider> = match cfg.brain.fast_provider.as_str() {
+        "heuristic-local" => Arc::new(LocalHeuristicLlmProvider),
+        "ollama" => ollama_structured.clone(),
+        _ => Arc::new(GeminiLlmProvider::new(cfg.brain.gemini_fast_model.clone())),
     };
-    let deep_llm: Arc<dyn mimir_core::LlmProvider> = if cfg.brain.deep_provider == "heuristic-local"
-    {
-        Arc::new(LocalHeuristicLlmProvider)
-    } else {
-        Arc::new(GeminiLlmProvider::new(cfg.brain.gemini_deep_model.clone()))
+    let deep_llm: Arc<dyn mimir_core::LlmProvider> = match cfg.brain.deep_provider.as_str() {
+        "heuristic-local" => Arc::new(LocalHeuristicLlmProvider),
+        "ollama" => Arc::new(OllamaLlmProvider::new(
+            cfg.brain.ollama_endpoint.clone(),
+            cfg.brain.ollama_model.clone(),
+        )),
+        _ => Arc::new(GeminiLlmProvider::new(cfg.brain.gemini_deep_model.clone())),
     };
-    let router = Arc::new(LlmRouter::new(fast_llm, deep_llm));
+    // Automatic 3-tier failover: primary -> local Ollama SLM (when primary is cloud
+    // and GEMINI_API_KEY is absent in LaunchServices/Keychain) -> LocalHeuristicLlmProvider.
+    let secondary_fallback: Option<Arc<dyn mimir_core::LlmProvider>> =
+        if cfg.brain.fast_provider != "heuristic-local" && cfg.brain.fast_provider != "ollama" {
+            Some(ollama_structured)
+        } else {
+            None
+        };
+    let router = Arc::new(LlmRouter::with_fallbacks(
+        fast_llm,
+        deep_llm,
+        secondary_fallback,
+        Arc::new(LocalHeuristicLlmProvider),
+    ));
 
+    let embedder = Arc::new(OllamaEmbeddingProvider::new(
+        cfg.brain.ollama_endpoint.clone(),
+        cfg.brain.ollama_embedding_model.clone(),
+    ));
     let brain = Arc::new(
         SlidingWindowBrain::new(
             cfg.brain.clone(),
@@ -289,6 +317,7 @@ pub fn run(options: DaemonOptions) -> Result<()> {
             bus.clone(),
         )
         .with_store(store.clone())
+        .with_embedder(embedder)
         .with_background_prefetch(true),
     );
 

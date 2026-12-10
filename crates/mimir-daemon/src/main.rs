@@ -34,8 +34,24 @@ fn main() -> Result<()> {
                mimird --headless-check   Fast non-GUI startup smoke check\n  \
                mimird --socket <path>    Serve a non-default socket path\n  \
                mimird --install-daemon   Install the io.mimir.daemon LaunchAgent (starts at login)\n  \
-               mimird --uninstall-daemon Remove the io.mimir.daemon LaunchAgent"
+               mimird --uninstall-daemon Remove the io.mimir.daemon LaunchAgent\n  \
+               mimird --set-gemini-key   Save GEMINI_API_KEY from env (or stdin) into OS Keychain"
         );
+        return Ok(());
+    }
+
+    if args.iter().any(|a| a == "--set-gemini-key") {
+        let key = match std::env::var("GEMINI_API_KEY") {
+            Ok(v) if !v.trim().is_empty() => v,
+            _ => {
+                use std::io::Read;
+                let mut buf = String::new();
+                std::io::stdin().read_to_string(&mut buf)?;
+                buf
+            }
+        };
+        mimir_brain::GeminiLlmProvider::store_api_key_in_keychain(&key)?;
+        println!("Saved Gemini API key to OS Keychain (service: mimir). Restart Mimir to use Gemini in GUI launches.");
         return Ok(());
     }
 

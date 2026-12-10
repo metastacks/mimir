@@ -314,7 +314,7 @@ impl HudStateModel {
                     self.adhd_reel = reel;
                 }
                 BrainEvent::ConversationStateUpdated(state) => {
-                    self.conversation_state = state;
+                    self.conversation_state = *state;
                 }
                 BrainEvent::ContextItemsSurfaced {
                     utterance_ids,
@@ -1592,6 +1592,7 @@ fn MimirHudApp() -> Element {
                         let mut pb_pref = publish_brain.clone();
                         let mut pb_dwell = publish_brain.clone();
                         let mut pb_conf = publish_brain.clone();
+                        let mut pb_drift = publish_brain.clone();
                         let mut pb_save = publish_brain.clone();
                         let mut pb_reset = publish_brain.clone();
                         let b_utts = b.clone();
@@ -1606,6 +1607,7 @@ fn MimirHudApp() -> Element {
                         let b_pref = b.clone();
                         let b_dwell = b.clone();
                         let b_conf = b.clone();
+                        let b_drift = b.clone();
                         let b_save = b.clone();
                         let theme_badge = match snap.conversation_state.theme_stability {
                             ThemeStability::Idle => ("Idle", "#64748b"),
@@ -1901,6 +1903,21 @@ fn MimirHudApp() -> Element {
                                         div {
                                             style: "color: #94a3b8; margin-top: 2px;",
                                             "🧭 {snap.conversation_state.short_term_topic}"
+                                        }
+                                        if !snap.conversation_state.active_provider.is_empty() || snap.conversation_state.theme_similarity_pct.is_some() {
+                                            div {
+                                                style: "display: flex; justify-content: space-between; margin-top: 3px; font-size: 9.5px; color: #64748b; font-family: ui-monospace, monospace;",
+                                                span {
+                                                    if snap.conversation_state.active_provider.is_empty() {
+                                                        "model: pending"
+                                                    } else {
+                                                        "model: {snap.conversation_state.active_provider}"
+                                                    }
+                                                }
+                                                if let Some(sim) = snap.conversation_state.theme_similarity_pct {
+                                                    span { "theme_sim: {sim}%" }
+                                                }
+                                            }
                                         }
                                     }
                                     div {
@@ -2200,6 +2217,29 @@ fn MimirHudApp() -> Element {
                                                         let mut next = b_conf.clone();
                                                         next.long_term_theme_confirmations = v;
                                                         pb_conf(next, false);
+                                                    }
+                                                },
+                                            }
+                                        }
+                                        // 13. System-1 Embedding Drift Threshold
+                                        div {
+                                            div {
+                                                style: "display: flex; justify-content: space-between;",
+                                                span { title: "Cosine similarity floor below which local embeddings flag semantic drift away from the anchored theme.", "Semantic Drift Threshold" }
+                                                span { style: "font-family: ui-monospace, monospace; color: #f8fafc;", "{b.embedding_drift_threshold_pct}%" }
+                                            }
+                                            input {
+                                                r#type: "range",
+                                                min: "25",
+                                                max: "80",
+                                                step: "2",
+                                                value: "{b.embedding_drift_threshold_pct}",
+                                                style: "width: 100%; accent-color: #a78bfa;",
+                                                oninput: move |e| {
+                                                    if let Ok(v) = e.value().parse::<u32>() {
+                                                        let mut next = b_drift.clone();
+                                                        next.embedding_drift_threshold_pct = v;
+                                                        pb_drift(next, false);
                                                     }
                                                 },
                                             }
@@ -2606,8 +2646,22 @@ fn MimirHudApp() -> Element {
                             }
                         }
                         div {
-                            style: "display: flex; justify-content: space-between; gap: 6px; font-weight: 700; color: #f8fafc;",
+                            style: "display: flex; justify-content: space-between; align-items: center; gap: 6px; font-weight: 700; color: #f8fafc;",
                             span { "🧭 NOW · {short_now}" }
+                            if !cs.conversation_intent.is_empty() {
+                                span {
+                                    style: "font-size: 9.5px; padding: 1px 5px; border-radius: 999px; \
+                                            background: rgba(56,189,248,0.16); color: #7dd3fc; \
+                                            font-weight: 500; white-space: nowrap;",
+                                    "{cs.conversation_intent}"
+                                }
+                            }
+                        }
+                        if !cs.key_insight.is_empty() {
+                            div {
+                                style: "color: #cbd5e1; margin-top: 2px; font-size: 11px;",
+                                "✦ {cs.key_insight}"
+                            }
                         }
                         div {
                             style: "color: #94a3b8; margin-top: 3px; cursor: pointer;",
@@ -3209,7 +3263,7 @@ mod tests {
             ..ConversationState::default()
         };
         hud.apply_event(MimirEvent::Brain(BrainEvent::ConversationStateUpdated(
-            conv.clone(),
+            Box::new(conv.clone()),
         )));
         assert_eq!(hud.conversation_state, conv);
     }
