@@ -1,0 +1,53 @@
+id = "01_tangent_immunity"
+description = "Audio/VAD debugging session interrupted twice by quick household tangents before returning to the main theme."
+
+[[turns]]
+ts_ms = 0
+text = "We need to fix the microphone sensitivity and premature endpointing in Mimir's VAD pipeline."
+expected_theme = "Mimir VAD and audio pipeline tuning"
+expected_theme_keywords = ["Mimir", "VAD", "microphone", "audio", "endpointing", "sensitivity"]
+expected_short_keywords = ["VAD", "microphone", "endpointing"]
+
+[[turns]]
+ts_ms = 6000
+text = "Right now the noise gate floor sits at minus thirty-eight dBFS, so soft desk speech drops below it."
+expected_theme = "Mimir VAD and audio pipeline tuning"
+expected_theme_keywords = ["Mimir", "VAD", "microphone", "audio", "noise", "gate"]
+expected_short_keywords = ["noise gate", "dBFS", "floor"]
+
+[[turns]]
+ts_ms = 14000
+text = "If we widen the hysteresis gap between start and keep-alive thresholds and bump hangover to eleven hundred milliseconds, natural word gaps won't chop sentences."
+expected_theme = "Mimir VAD and audio pipeline tuning"
+expected_theme_keywords = ["Mimir", "VAD", "audio", "hysteresis", "hangover"]
+expected_short_keywords = ["hysteresis", "hangover"]
+
+[[turns]]
+ts_ms = 22000
+text = "Oh hold on, did we remember to buy cat food on the way home tonight?"
+expected_theme = "Mimir VAD and audio pipeline tuning"
+expected_theme_keywords = ["Mimir", "VAD", "microphone", "audio", "hysteresis", "hangover"]
+expected_short_keywords = ["cat food"]
+is_tangent = true
+
+[[turns]]
+ts_ms = 30000
+text = "Back to the audio pipeline: let's add a live dBFS meter above the VAD sliders so we can watch our voice level while tuning."
+expected_theme = "Mimir VAD and audio pipeline tuning"
+expected_theme_keywords = ["Mimir", "VAD", "microphone", "audio", "dBFS", "sliders"]
+expected_short_keywords = ["dBFS", "sliders", "VAD"]
+
+[[turns]]
+ts_ms = 38000
+text = "Wait, what time is dinner with Sarah tomorrow evening?"
+expected_theme = "Mimir VAD and audio pipeline tuning"
+expected_theme_keywords = ["Mimir", "VAD", "microphone", "audio", "dBFS"]
+expected_short_keywords = ["dinner", "Sarah"]
+is_tangent = true
+
+[[turns]]
+ts_ms = 46000
+text = "Okay, once the Soft Desk Mic preset is saved into config.toml, Whisper AGC will lift quiet speech cleanly without clipping."
+expected_theme = "Mimir VAD and audio pipeline tuning"
+expected_theme_keywords = ["Mimir", "VAD", "microphone", "audio", "Whisper", "AGC"]
+expected_short_keywords = ["Soft Desk", "Whisper", "AGC"]

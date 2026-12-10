@@ -16,6 +16,7 @@
 //!   earshot cascade and W2 spoken-language gate and cannot measure real
 //!   leakage).
 
+pub mod brain_eval;
 pub mod cli;
 pub mod corpus;
 pub mod driver;

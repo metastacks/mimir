@@ -1,0 +1,30 @@
+id = "04_pronoun_self_correction"
+description = "Natural messy speech with pronouns and mid-thought self-corrections testing coreference and abstraction over verbatim copying."
+
+[[turns]]
+ts_ms = 0
+text = "We should probably ship the Obsidian vault connector update on Tuesday afternoon."
+expected_theme = "Obsidian connector release scheduling"
+expected_theme_keywords = ["Obsidian", "connector", "release", "ship", "vault"]
+expected_short_keywords = ["Obsidian", "Tuesday"]
+
+[[turns]]
+ts_ms = 8000
+text = "Actually no, scratch that, push it to Friday morning so we have time to finish the FTS5 benchmark."
+expected_theme = "Obsidian connector release scheduling"
+expected_theme_keywords = ["Obsidian", "connector", "release", "Friday", "FTS5"]
+expected_short_keywords = ["Friday", "FTS5"]
+
+[[turns]]
+ts_ms = 16000
+text = "And make sure it doesn't block the main audio thread when indexing ten thousand markdown notes."
+expected_theme = "Obsidian connector release scheduling"
+expected_theme_keywords = ["Obsidian", "connector", "indexing", "audio", "markdown", "FTS5"]
+expected_short_keywords = ["audio", "indexing", "markdown"]
+
+[[turns]]
+ts_ms = 26000
+text = "Right, moving that into spawn_blocking fixed it completely and kept search under five milliseconds."
+expected_theme = "Obsidian connector release scheduling"
+expected_theme_keywords = ["Obsidian", "spawn_blocking", "search", "connector", "indexing"]
+expected_short_keywords = ["spawn_blocking", "search"]

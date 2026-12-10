@@ -1,6 +1,10 @@
 //! Hand-rolled CLI: `run`, `verify-repeatability`, `compare`, `report`
 //! (`REQ-EVL-02`..`REQ-EVL-04`). No clap — a fixed, reviewable surface.
 
+use crate::brain_eval::{
+    export_dialogue_from_db, load_all_dialogue_fixtures, load_dialogue_fixture, render_html_report,
+    run_dialogue_eval, BrainRunResult, BrainStrategySpec,
+};
 use crate::corpus::Corpus;
 use crate::report::render_markdown;
 use crate::runner;
@@ -23,9 +27,12 @@ pub fn parse_args(argv: &[String]) -> Result<Args> {
     let command = iter
         .next()
         .context(
-            "usage: mimir-eval <run|verify-repeatability|compare|report> [flags]\n\
+            "usage: mimir-eval <run|verify-repeatability|compare|report|brain-watch|brain-sweep|export-dialogue> [flags]\n\
                   flags: --corpus <dir> --scenarios <dir> --profile <name> --out <path>\n\
                          --baseline <path> --current <path>\n\
+                         --dialogue <file.toml> --dialogues <dir> --strategies <csv> --model <name> --embed <name>\n\
+                         --hot-utts <n> --hot-age <secs> --dwell-secs <secs> --confirmations <n> --drift-pct <pct>\n\
+                         --html <path> --db <mimir.db> --limit <n>\n\
                          --require-silence-cpu-drop-pct <pct> --require-onset-recall <x>\n\
                          --max-noise-stt-leak <x> --max-erasure-ratio <x> --enforce-v11-gates",
         )?
@@ -118,8 +125,13 @@ pub async fn execute(args: Args) -> Result<ExitCode> {
         "verify-repeatability" => cmd_verify_repeatability(&args, &root).await,
         "compare" => cmd_compare(&args, &root).await,
         "report" => cmd_report(&args),
+        "brain-watch" => cmd_brain_watch(&args, &root).await,
+        "brain-sweep" => cmd_brain_sweep(&args, &root).await,
+        "export-dialogue" => cmd_export_dialogue(&args),
         other => {
-            bail!("unknown command '{other}' (expected run|verify-repeatability|compare|report)")
+            bail!(
+                "unknown command '{other}' (expected run|verify-repeatability|compare|report|brain-watch|brain-sweep|export-dialogue)"
+            )
         }
     }
 }
@@ -435,4 +447,165 @@ fn metric_by_name(m: &Metrics, name: &str) -> Option<f64> {
         "guard_benign_false_positive_rate" => m.guard_benign_false_positive_rate,
         _ => None,
     }
+}
+
+fn tuning_from_flags(args: &Args) -> mimir_core::RuntimeBrainTuning {
+    let mut t = mimir_core::RuntimeBrainTuning::default();
+    if let Some(v) = args.flags.get("hot-utts").and_then(|s| s.parse().ok()) {
+        t.hot_window_max_utterances = v;
+    }
+    if let Some(v) = args.flags.get("hot-age").and_then(|s| s.parse().ok()) {
+        t.hot_window_max_age_secs = v;
+    }
+    if let Some(v) = args.flags.get("episodes").and_then(|s| s.parse().ok()) {
+        t.recent_episode_summaries_max = v;
+    }
+    if let Some(v) = args.flags.get("quiet-ms").and_then(|s| s.parse().ok()) {
+        t.batch_quiet_window_ms = v;
+    }
+    if let Some(v) = args.flags.get("word-thr").and_then(|s| s.parse().ok()) {
+        t.batch_word_threshold = v;
+    }
+    if let Some(v) = args.flags.get("dwell-secs").and_then(|s| s.parse().ok()) {
+        t.long_term_theme_min_dwell_secs = v;
+    }
+    if let Some(v) = args.flags.get("confirmations").and_then(|s| s.parse().ok()) {
+        t.long_term_theme_confirmations = v;
+    }
+    if let Some(v) = args.flags.get("drift-pct").and_then(|s| s.parse().ok()) {
+        t.embedding_drift_threshold_pct = v;
+    }
+    t.sanitized()
+}
+
+async fn cmd_brain_watch(args: &Args, root: &std::path::Path) -> Result<ExitCode> {
+    let dialogue_path = args
+        .flags
+        .get("dialogue")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| root.join("eval/dialogues/01_tangent_immunity.toml"));
+    let fixture = load_dialogue_fixture(&dialogue_path)?;
+    let strategy = args
+        .flags
+        .get("strategy")
+        .map(String::as_str)
+        .unwrap_or("S3-hybrid");
+    let model = args.flags.get("model").map(String::as_str);
+    let embed = args.flags.get("embed").map(String::as_str);
+    let tuning = tuning_from_flags(args);
+    let spec = BrainStrategySpec::from_name(strategy, model, embed, tuning)?;
+    let result = run_dialogue_eval(&fixture, &spec, true).await?;
+
+    if let Some(out) = args.flags.get("out") {
+        let p = PathBuf::from(out);
+        if let Some(parent) = p.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&p, serde_json::to_string_pretty(&result)?)?;
+        println!("==> Trace JSON written to {}", p.display());
+    }
+    if let Some(html_out) = args.flags.get("html") {
+        let p = PathBuf::from(html_out);
+        if let Some(parent) = p.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&p, render_html_report(&[result]))?;
+        println!("==> Interactive HTML trace written to {}", p.display());
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+async fn cmd_brain_sweep(args: &Args, root: &std::path::Path) -> Result<ExitCode> {
+    let fixtures = if let Some(single) = args.flags.get("dialogue") {
+        vec![load_dialogue_fixture(&PathBuf::from(single))?]
+    } else {
+        let dir = args
+            .flags
+            .get("dialogues")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| root.join("eval/dialogues"));
+        load_all_dialogue_fixtures(&dir)?
+    };
+    let strategies_csv = args
+        .flags
+        .get("strategies")
+        .cloned()
+        .unwrap_or_else(|| "S0-heuristic,S2-ollama,S3-hybrid".to_string());
+    let model = args.flags.get("model").map(String::as_str);
+    let embed = args.flags.get("embed").map(String::as_str);
+    let base_tuning = tuning_from_flags(args);
+    let print_live = args.flags.contains_key("verbose");
+
+    let mut all_results: Vec<BrainRunResult> = Vec::new();
+    println!(
+        "==> Running brain-sweep across {} dialogue(s) × [{}]",
+        fixtures.len(),
+        strategies_csv
+    );
+    for strat_name in strategies_csv.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let spec = BrainStrategySpec::from_name(strat_name, model, embed, base_tuning.clone())?;
+        for fixture in &fixtures {
+            let res = run_dialogue_eval(fixture, &spec, print_live).await?;
+            let s = &res.scorecard;
+            println!(
+                "  {:<30} | {:<36} | score={:5.1} | theme={:3.0}% | tang={:3.0}% | WD={:.3} | lat={:4}ms | copy={:.2} | calls={}(fb:{})",
+                s.dialogue_id,
+                s.strategy,
+                s.composite_score,
+                s.theme_accuracy_rate * 100.0,
+                s.tangent_immunity_rate * 100.0,
+                s.theme_window_diff,
+                s.p50_latency_ms,
+                s.mean_verbatim_copy_ratio,
+                s.llm_calls,
+                s.fallback_calls
+            );
+            all_results.push(res);
+        }
+    }
+
+    if let Some(out) = args.flags.get("out") {
+        let p = PathBuf::from(out);
+        if let Some(parent) = p.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&p, serde_json::to_string_pretty(&all_results)?)?;
+        println!("==> Sweep JSON written to {}", p.display());
+    }
+    let html_path = args
+        .flags
+        .get("html")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| root.join("eval/reports/brain_sweep_report.html"));
+    if let Some(parent) = html_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(&html_path, render_html_report(&all_results))?;
+    println!("==> Interactive HTML sweep report written to {}", html_path.display());
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_export_dialogue(args: &Args) -> Result<ExitCode> {
+    let db = args
+        .flags
+        .get("db")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| mimir_core::MimirConfig::default_data_dir().join("mimir.db"));
+    let limit = args
+        .flags
+        .get("limit")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(40);
+    let out = args
+        .flags
+        .get("out")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("eval/dialogues/exported_session.toml"));
+    let count = export_dialogue_from_db(&db, limit, &out)?;
+    println!(
+        "==> Exported {count} SpeechGuard-sanitized utterances from {} to {}",
+        db.display(),
+        out.display()
+    );
+    Ok(ExitCode::SUCCESS)
 }

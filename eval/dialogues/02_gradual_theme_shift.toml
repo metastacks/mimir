@@ -1,0 +1,67 @@
+id = "02_gradual_theme_shift"
+description = "Work meeting transitioning from Q3 Budget Review to Panther Lake Server Rack Delivery and finally Customer Demo Prep."
+
+[[turns]]
+ts_ms = 0
+text = "Let's start with the Q3 budget spreadsheet and check our cloud infrastructure spend variance."
+expected_theme = "Q3 budget review"
+expected_theme_keywords = ["Q3", "budget", "spend", "cloud"]
+expected_short_keywords = ["Q3", "budget", "spend"]
+
+[[turns]]
+ts_ms = 10000
+text = "Finance flagged that GPU sandbox spend ran twelve percent over the Q3 budget forecast."
+expected_theme = "Q3 budget review"
+expected_theme_keywords = ["Q3", "budget", "spend", "GPU", "Finance"]
+expected_short_keywords = ["Finance", "GPU", "budget"]
+
+[[turns]]
+ts_ms = 22000
+text = "We can offset the Q3 budget overrun by shutting down idle OpenShift build sandboxes overnight."
+expected_theme = "Q3 budget review"
+expected_theme_keywords = ["Q3", "budget", "OpenShift", "spend"]
+expected_short_keywords = ["OpenShift", "budget"]
+
+[[turns]]
+ts_ms = 90000
+text = "Alright, switching gears completely: the Panther Lake server rack arrives in the lab next Tuesday."
+expected_theme = "Panther Lake server rack delivery"
+expected_theme_keywords = ["Panther Lake", "server", "rack", "lab", "hardware"]
+expected_short_keywords = ["Panther Lake", "rack"]
+theme_shift_here = true
+
+[[turns]]
+ts_ms = 102000
+text = "We need the power distribution unit and ten-gigabit switch ports ready before the Panther Lake rack gets wheeled in."
+expected_theme = "Panther Lake server rack delivery"
+expected_theme_keywords = ["Panther Lake", "server", "rack", "power", "switch"]
+expected_short_keywords = ["Panther Lake", "power", "switch"]
+
+[[turns]]
+ts_ms = 114000
+text = "Dave confirmed the Panther Lake BIOS firmware images are staged on the provisioning bastion."
+expected_theme = "Panther Lake server rack delivery"
+expected_theme_keywords = ["Panther Lake", "BIOS", "firmware", "rack"]
+expected_short_keywords = ["Panther Lake", "BIOS", "firmware"]
+
+[[turns]]
+ts_ms = 190000
+text = "Last item on our agenda is the Red Hat Summit customer demo rehearsal scheduled for October fifth."
+expected_theme = "Customer demo rehearsal and prep"
+expected_theme_keywords = ["demo", "Summit", "customer", "rehearsal", "Red Hat"]
+expected_short_keywords = ["Summit", "demo", "October"]
+theme_shift_here = true
+
+[[turns]]
+ts_ms = 202000
+text = "Make sure the customer demo script has a pre-recorded fallback video in case conference Wi-Fi drops."
+expected_theme = "Customer demo rehearsal and prep"
+expected_theme_keywords = ["demo", "customer", "rehearsal", "video", "Wi-Fi"]
+expected_short_keywords = ["demo", "fallback", "Wi-Fi"]
+
+[[turns]]
+ts_ms = 214000
+text = "Let's freeze the customer demo slide deck by Wednesday afternoon so marketing can review the brand visuals."
+expected_theme = "Customer demo rehearsal and prep"
+expected_theme_keywords = ["demo", "slide", "deck", "customer", "marketing"]
+expected_short_keywords = ["demo", "slide", "Wednesday"]
