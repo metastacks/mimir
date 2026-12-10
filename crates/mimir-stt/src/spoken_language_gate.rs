@@ -117,11 +117,16 @@ const SUSTAINED_HARMONICITY: f32 = 0.85;
 /// energy-weighted spectral centroid may sit below 250 Hz (`175–220 Hz`) yet
 /// remains cleanly separated from steady tonal/mechanical noise (bells,
 /// vacuums) and broadband/impulsive noise (breathing, knocks).
-const VOICED_SPEECH_HARMONICITY_MIN: f32 = 0.70;
+const VOICED_SPEECH_HARMONICITY_MIN: f32 = 0.68;
 const VOICED_SPEECH_FRACTION_MIN: f32 = 0.65;
 const VOICED_SPEECH_DYNAMICS_MIN_DB: f32 = 11.5;
 /// Branch 2 — spoken-band spectrum: minimum energy-weighted centroid.
 const SPECTRAL_CENTROID_MIN_HZ: f32 = 250.0;
+/// Branch 2b — warm laptop-mic speech band (`205–250 Hz` centroid, strictly
+/// above ESC-50 breathing at `170 Hz` and wood knocks at `198 Hz`), gated by
+/// stronger voicing density (`>= 0.55`) to reject impulsive/breathy noise.
+const WARM_MIC_CENTROID_MIN_HZ: f32 = 205.0;
+const WARM_MIC_VOICED_FRACTION_MIN: f32 = 0.55;
 /// Branch 2 — syllabic amplitude dynamics: minimum envelope p90/p10 range.
 const ENVELOPE_DYNAMICS_MIN_DB: f32 = 13.5;
 /// Branch 2 — voicing presence: minimum voiced-frame fraction.
@@ -378,13 +383,17 @@ impl SpokenLanguageGate for PortableSpokenLanguageGate {
         {
             return SpokenLanguageDecision::Spoken;
         }
-        // Branch 2: spoken-language structure — formant-band spectrum,
+        // Branch 2: spoken-language structure — formant-band spectrum (or
+        // warm laptop-mic 205-250 Hz band with >= 55% voiced frames),
         // syllabic amplitude dynamics, voicing presence, syllable-rate
         // modulation, and enough active audio to trust the estimates.
+        let spectrum_and_voicing_ok = (f.spectral_centroid_hz >= SPECTRAL_CENTROID_MIN_HZ
+            && f.voiced_fraction >= VOICED_FRACTION_MIN)
+            || (f.spectral_centroid_hz >= WARM_MIC_CENTROID_MIN_HZ
+                && f.voiced_fraction >= WARM_MIC_VOICED_FRACTION_MIN);
         if f.active_frames >= MIN_ACTIVE_FRAMES
-            && f.spectral_centroid_hz >= SPECTRAL_CENTROID_MIN_HZ
+            && spectrum_and_voicing_ok
             && f.envelope_dynamic_range_db >= ENVELOPE_DYNAMICS_MIN_DB
-            && f.voiced_fraction >= VOICED_FRACTION_MIN
             && f.syllabic_modulation >= SYLLABIC_MODULATION_MIN
         {
             return SpokenLanguageDecision::Spoken;
@@ -695,6 +704,51 @@ mod tests {
             PortableSpokenLanguageGate::new().classify(&pcm),
             SpokenLanguageDecision::Spoken,
             "close-mic male speech should pass Stage-2: {f:?}"
+        );
+    }
+
+    /// Regression test: desk-distance conversational speech on a MacBook Pro
+    /// built-in mic often exhibits a warm spectral centroid (`205–250 Hz`) and
+    /// moderate harmonicity (`0.55–0.67`, below Branch 1b) paired with strong
+    /// voicing (`>= 0.55`) and syllabic modulation (`>= 13.5 dB`). Branch 2b
+    /// MUST accept this as `Spoken` without admitting lower-centroid breathing
+    /// or knocks.
+    #[test]
+    fn warm_laptop_mic_desk_speech_below_250hz_is_accepted() {
+        let mut rng = DeterministicNoise::new(0xD35C_59EE);
+        let mut phase_acc = 0.0f32;
+        let pcm: Vec<f32> = (0..16_000 * 2_500 / 1_000)
+            .map(|i| {
+                let t = i as f32 / 16_000.0;
+                // Natural ~3.8 Hz syllabic envelope (~16+ dB dynamic range).
+                let env = 0.54 + 0.46 * (2.0 * std::f32::consts::PI * 3.8 * t).sin();
+                // Warm fundamental (~150 Hz) + 2nd harmonic (~300 Hz) + fricative
+                // aspiration so centroid lands cleanly in 205..250 Hz while
+                // harmonicity sits below Branch 1b (0.68) and voiced_fraction >= 0.55.
+                let f0 = 125.0 + 15.0 * (2.0 * std::f32::consts::PI * 1.7 * t).sin();
+                phase_acc += 2.0 * std::f32::consts::PI * f0 / 16_000.0;
+                let voiced = 1.00 * phase_acc.sin()
+                    + 0.42 * (2.0 * phase_acc).sin()
+                    + 0.12 * (3.0 * phase_acc).sin();
+                let aspiration = 1.15 * rng.next_f32();
+                0.025 * env * (voiced + aspiration)
+            })
+            .collect();
+        let f = analyze(&pcm);
+        assert!(
+            (WARM_MIC_CENTROID_MIN_HZ..SPECTRAL_CENTROID_MIN_HZ).contains(&f.spectral_centroid_hz),
+            "fixture must exercise the 205..250 Hz warm-mic band, got {:.1} Hz ({f:?})",
+            f.spectral_centroid_hz
+        );
+        assert!(
+            f.mean_harmonicity < VOICED_SPEECH_HARMONICITY_MIN,
+            "fixture must exercise Branch 2b (harm < 0.68), got {:.3} ({f:?})",
+            f.mean_harmonicity
+        );
+        assert_eq!(
+            PortableSpokenLanguageGate::new().classify(&pcm),
+            SpokenLanguageDecision::Spoken,
+            "warm laptop-mic desk speech should pass Branch 2b: {f:?}"
         );
     }
 }

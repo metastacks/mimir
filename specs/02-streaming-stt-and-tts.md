@@ -59,8 +59,8 @@ flowchart LR
 | **Cloud Streaming Adapter (Deepgram / Gemini Live)** | WebSocket / gRPC | 0 MB local | Lowest latency + optional cloud speaker diarization. | **Optional Opt-In Provider** |
 
 ### Memory & Idle Model Unloading (Energy Optimization)
-- **Lazy Metal Initialization (`0 MB` idle GPU VRAM)**: `WhisperLocalSttEngine::new_lazy` starts with the Metal model **unloaded** (`0 MB` GPU residency sets, `0%` GPU activity) and loads `ggml-base.en.bin` on demand in **~80 ms** on Apple Silicon when the first speech segment completes.
-- **Single-Pass Finalized Inference**: For `whisper-metal`, decoding runs once on the trimmed finalized utterance rather than repeating multi-second GPU beam searches mid-utterance, cutting active GPU energy by ~4–5×.
+- **Lazy Metal Initialization (`0 MB` idle GPU VRAM)**: `WhisperLocalSttEngine::new_lazy` starts with the Metal model **unloaded** (`0 MB` GPU residency sets, `0%` GPU activity) and loads `ggml-base.en.bin` on demand in **~80 ms** on Apple Silicon when speech is confirmed.
+- **Throttled Stage-2-Gated Streaming Partials & Gentle AGC**: Short utterances (`< 1.2 s` post-onset) run a single finalized pass on the trimmed audio (`0.006` RMS / `450 ms` lead-in) normalized by `apply_gentle_speech_agc` (lifts active `>= 0.005` RMS speech toward `-24 dBFS`, capped at `4×` and `0.85` peak). Longer utterances emit throttled (~`1.2 s` stride) live partials gated by `PortableSpokenLanguageGate` (including its `205–250 Hz` warm laptop-mic band) and `try_lock` so `finalize` is never blocked.
 - **Automatic Idle Unload**: `SttEngine::unload_if_idle(now_ms, idle_timeout_ms)` automatically drops the loaded `WhisperEngine` and its Metal compute/KV buffers (~330 MB unified memory) after `unload_after_idle_mins` of silence (default: **2 minutes**, configurable in `config.toml`), returning Mimir to its `< 90 MB` idle footprint and `0%` GPU power.
 
 ### Local Model Artifact Registry & Bootstrap (`REQ-STT-04`)

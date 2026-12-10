@@ -532,9 +532,59 @@ pub async fn ensure_default_whisper_model(models_dir: &Path) -> Result<PathBuf> 
     Ok(final_path)
 }
 
+/// Trims excess leading dead-air from the 3s pre-roll buffer down to ~450 ms
+/// before the first soft speech frame (`0.006` RMS ≈ `-44 dBFS`) so opening
+/// consonants and quiet desk-distance words are preserved while Whisper stays
+/// crisp.
+pub fn trim_leading_dead_air(pcm_16k: &[f32]) -> &[f32] {
+    let first_voiced = pcm_16k
+        .chunks(512)
+        .position(|fr| {
+            let rms = (fr.iter().map(|s| s * s).sum::<f32>() / fr.len().max(1) as f32).sqrt();
+            rms >= 0.006
+        })
+        .map(|idx| (idx * 512).saturating_sub(7_200))
+        .unwrap_or(0);
+    &pcm_16k[first_voiced..]
+}
+
+/// Applies gentle automatic gain normalization to quiet desk-distance speech
+/// before local Whisper inference: lifts active speech (`>= 0.005` frame RMS)
+/// toward `-24 dBFS` (`0.06` RMS), capped at `4.0x` (`+12 dB`) and `0.85` peak
+/// so soft speech gains crispness without distorting louder voices or boosting
+/// pure silence.
+pub fn apply_gentle_speech_agc(pcm: &[f32]) -> Vec<f32> {
+    let mut active_sq = 0.0f64;
+    let mut active_n = 0usize;
+    let mut peak = 0.0f32;
+    for fr in pcm.chunks(512) {
+        let rms = (fr.iter().map(|s| s * s).sum::<f32>() / fr.len().max(1) as f32).sqrt();
+        if rms >= 0.005 {
+            for &s in fr {
+                active_sq += f64::from(s) * f64::from(s);
+                peak = peak.max(s.abs());
+            }
+            active_n += fr.len();
+        }
+    }
+    if active_n == 0 || peak < 1e-4 {
+        return pcm.to_vec();
+    }
+    let active_rms = (active_sq / active_n as f64).sqrt() as f32;
+    let target_gain = (0.06 / active_rms.max(1e-4)).clamp(1.0, 4.0);
+    let safe_gain = target_gain.min(0.85 / peak);
+    if (safe_gain - 1.0).abs() < 0.02 {
+        return pcm.to_vec();
+    }
+    pcm.iter()
+        .map(|&s| (s * safe_gain).clamp(-1.0, 1.0))
+        .collect()
+}
+
 #[cfg(any(feature = "whisper-metal", feature = "whisper-cpu"))]
 pub mod whisper_local {
     use super::*;
+    use crate::spoken_language_gate::PortableSpokenLanguageGate;
     use std::sync::atomic::{AtomicI64, Ordering};
     use std::sync::Mutex;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -547,18 +597,41 @@ pub mod whisper_local {
             .unwrap_or(0)
     }
 
+    /// Per-utterance streaming accumulator used to emit throttled live partial
+    /// hypotheses during long utterances without starving `finalize`.
+    struct PartialAccum {
+        pcm: Vec<f32>,
+        samples_since_decode: usize,
+        last_touched_ms: i64,
+    }
+
+    /// Emit a live Whisper partial roughly every 1.2 s of new post-onset speech
+    /// (~19,200 samples at 16 kHz). Short utterances (< 1.2 s) incur zero extra
+    /// GPU passes and go straight to `finalize`.
+    const PARTIAL_DECODE_STRIDE_SAMPLES: usize = 19_200;
+    /// Cap buffered partial audio at 30 s (`max_utterance_ms` + pre-roll).
+    const PARTIAL_MAX_BUFFER_SAMPLES: usize = 16_000 * 30;
+    /// Keep at most 4 in-flight partial buffers so abandoned utterances can
+    /// never leak memory.
+    const PARTIAL_MAX_UTTERANCES: usize = 4;
+
     /// Apple Silicon Metal-accelerated local `whisper.cpp` STT engine (`SPEC-02`).
     ///
-    /// Designed for ultra-low idle memory and 0% idle GPU power:
+    /// Designed for ultra-low idle memory, 0% idle GPU power, and live
+    /// feedback during long utterances:
     /// - Starts **unloaded** via `new_lazy` (~0 MB Metal VRAM, 0 GPU residency sets).
-    /// - Loads on demand in ~80 ms on Apple Silicon when speech actually finishes.
-    /// - Runs a single crisp finalized inference per utterance (no redundant mid-utterance GPU loops).
+    /// - Loads on demand in ~80 ms on Apple Silicon once speech is confirmed.
+    /// - Emits throttled (~1.2 s) Stage-2-gated live partials during long
+    ///   monologues using `try_lock` so `finalize` is never blocked; short
+    ///   utterances (< 1.2 s) incur zero extra GPU passes.
     /// - Automatically drops `WhisperEngine` (reclaiming ~330 MB unified memory + Metal buffers)
     ///   after `idle_timeout_ms` of silence.
     pub struct WhisperLocalSttEngine {
         model_path: PathBuf,
         engine: Arc<Mutex<Option<WhisperEngine>>>,
         last_used_ms: Arc<AtomicI64>,
+        partial_buffers: Arc<Mutex<HashMap<String, PartialAccum>>>,
+        partial_gate: PortableSpokenLanguageGate,
     }
 
     impl WhisperLocalSttEngine {
@@ -571,6 +644,8 @@ pub mod whisper_local {
                 model_path: model_path.to_path_buf(),
                 engine: Arc::new(Mutex::new(None)),
                 last_used_ms: Arc::new(AtomicI64::new(0)),
+                partial_buffers: Arc::new(Mutex::new(HashMap::new())),
+                partial_gate: PortableSpokenLanguageGate::new(),
             })
         }
 
@@ -608,36 +683,112 @@ pub mod whisper_local {
         }
 
         fn supports_streaming(&self) -> bool {
-            // Single-pass finalized decode avoids 4-5x redundant GPU beam searches during speech.
-            false
+            true
         }
 
         async fn feed_frame(
             &self,
-            _utterance_id: &UtteranceId,
-            _pcm_16k: &[f32],
+            utterance_id: &UtteranceId,
+            pcm_16k: &[f32],
         ) -> Result<Option<String>> {
-            Ok(None)
+            let now = unix_ms_now();
+            let snapshot_pcm = {
+                let mut map = self.partial_buffers.lock().expect("partial_buffers mutex");
+                let key = utterance_id.as_str().to_string();
+                let is_new = !map.contains_key(&key);
+                if is_new && map.len() >= PARTIAL_MAX_UTTERANCES {
+                    if let Some(oldest) = map
+                        .iter()
+                        .min_by_key(|(_, acc)| acc.last_touched_ms)
+                        .map(|(k, _)| k.clone())
+                    {
+                        map.remove(&oldest);
+                    }
+                }
+                let entry = map.entry(key).or_insert_with(|| PartialAccum {
+                    pcm: Vec::with_capacity(16_000 * 6),
+                    samples_since_decode: 0,
+                    last_touched_ms: now,
+                });
+                entry.pcm.extend_from_slice(pcm_16k);
+                if entry.pcm.len() > PARTIAL_MAX_BUFFER_SAMPLES {
+                    let drop_n = entry.pcm.len() - PARTIAL_MAX_BUFFER_SAMPLES;
+                    entry.pcm.drain(..drop_n);
+                }
+                entry.last_touched_ms = now;
+                // The first chunk (`seq == 0`) carries the 3s pre-roll + onset;
+                // start counting live post-onset audio from subsequent frames.
+                if !is_new {
+                    entry.samples_since_decode += pcm_16k.len();
+                }
+                if entry.samples_since_decode >= PARTIAL_DECODE_STRIDE_SAMPLES {
+                    entry.samples_since_decode = 0;
+                    Some(entry.pcm.clone())
+                } else {
+                    None
+                }
+            };
+
+            let Some(accum_pcm) = snapshot_pcm else {
+                return Ok(None);
+            };
+            let trimmed = trim_leading_dead_air(&accum_pcm);
+            let duration_ms = ((trimmed.len() as u64 * 1_000) / 16_000) as u32;
+            if duration_ms < 500 || self.partial_gate.classify(trimmed) == SpokenLanguageDecision::NonSpeech {
+                return Ok(None);
+            }
+            let boosted = apply_gentle_speech_agc(trimmed);
+            let engine_arc = self.engine.clone();
+            let model_path = self.model_path.clone();
+            let last_used = self.last_used_ms.clone();
+
+            let maybe_text = tokio::task::spawn_blocking(move || -> Result<Option<String>> {
+                // Non-blocking lock: if `finalize` or another pass owns the GPU,
+                // skip this preview tick rather than queueing behind it.
+                let Ok(mut guard) = engine_arc.try_lock() else {
+                    return Ok(None);
+                };
+                if guard.is_none() {
+                    tracing::info!(
+                        "Lazy-loading Apple Metal Whisper STT model on live speech: {}",
+                        model_path.display()
+                    );
+                    *guard = Some(Self::load_inner(&model_path)?);
+                }
+                let params = WhisperInferenceParams {
+                    language: Some("en".to_string()),
+                    ..Default::default()
+                };
+                let engine = guard.as_mut().expect("whisper engine initialized");
+                let res = engine
+                    .transcribe_with(&boosted, &params)
+                    .map_err(|e| anyhow::anyhow!("Whisper partial error: {e}"))?;
+                last_used.store(unix_ms_now(), Ordering::Relaxed);
+                let text = res.text.trim().to_string();
+                if text.is_empty() || is_hallucination(&text, duration_ms) {
+                    Ok(None)
+                } else {
+                    Ok(Some(text))
+                }
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("Whisper partial blocking worker failed: {e}"))??;
+
+            Ok(maybe_text)
         }
 
         async fn finalize(
             &self,
-            _utterance_id: &UtteranceId,
+            utterance_id: &UtteranceId,
             full_pcm_16k: &[f32],
             hint_vocab: &[String],
         ) -> Result<RawSttOutput> {
+            {
+                let mut map = self.partial_buffers.lock().expect("partial_buffers mutex");
+                map.remove(utterance_id.as_str());
+            }
             let t0 = std::time::Instant::now();
-            // Trim excess leading dead-air from the 3s pre-roll buffer down to ~350ms before speech
-            // so Whisper beam search stays crisp and never hits single-timestamp chunk skips.
-            let first_voiced = full_pcm_16k
-                .chunks(512)
-                .position(|fr| {
-                    let rms = (fr.iter().map(|s| s * s).sum::<f32>() / fr.len().max(1) as f32).sqrt();
-                    rms >= 0.012
-                })
-                .map(|idx| (idx * 512).saturating_sub(5_600))
-                .unwrap_or(0);
-            let trimmed = full_pcm_16k[first_voiced..].to_vec();
+            let trimmed = apply_gentle_speech_agc(trim_leading_dead_air(full_pcm_16k));
             let prompt = (!hint_vocab.is_empty()).then(|| hint_vocab.join(", "));
             let engine_arc = self.engine.clone();
             let model_path = self.model_path.clone();
@@ -678,6 +829,9 @@ pub mod whisper_local {
         }
 
         fn unload_if_idle(&self, now_ms: i64, idle_timeout_ms: i64) -> bool {
+            if let Ok(mut map) = self.partial_buffers.try_lock() {
+                map.retain(|_, acc| now_ms.saturating_sub(acc.last_touched_ms) < 60_000);
+            }
             let last = self.last_used_ms.load(Ordering::Relaxed);
             if last == 0 || now_ms.saturating_sub(last) < idle_timeout_ms {
                 return false;
@@ -1042,5 +1196,25 @@ mod tests {
             }
             other => panic!("expected Partial, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn gentle_speech_agc_lifts_quiet_desk_speech_without_clipping() {
+        // Quiet desk speech (~ -37 dBFS / 0.014 RMS, peak 0.02) gets cleanly lifted toward 0.06 RMS.
+        let quiet: Vec<f32> = (0..2_048)
+            .map(|i| 0.02 * (2.0 * std::f32::consts::PI * 220.0 * i as f32 / 16_000.0).sin())
+            .collect();
+        let lifted = apply_gentle_speech_agc(&quiet);
+        let quiet_rms = (quiet.iter().map(|s| s * s).sum::<f32>() / quiet.len() as f32).sqrt();
+        let lifted_rms = (lifted.iter().map(|s| s * s).sum::<f32>() / lifted.len() as f32).sqrt();
+        assert!(
+            lifted_rms > quiet_rms * 3.0 && lifted_rms <= 0.07,
+            "quiet={quiet_rms:.4} lifted={lifted_rms:.4}"
+        );
+        assert!(lifted.iter().all(|s| s.abs() <= 0.86));
+
+        // Pure room silence (< 0.005 RMS) is left completely untouched (never amplified).
+        let silence = vec![0.001f32; 2_048];
+        assert_eq!(apply_gentle_speech_agc(&silence), silence);
     }
 }
