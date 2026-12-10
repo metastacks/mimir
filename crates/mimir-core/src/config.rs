@@ -197,6 +197,8 @@ pub struct BrainConfig {
     pub block_coalesce_window_ms: i64,
     pub adhd_reel_min_update_interval_ms: i64,
     pub prefetch_cooldown_secs: u64,
+    pub long_term_theme_min_dwell_secs: u64,
+    pub long_term_theme_confirmations: u32,
 }
 
 /// Live-adjustable sliding context window, episode carry-over, batching, block
@@ -228,6 +230,10 @@ pub struct RuntimeBrainTuning {
     pub adhd_reel_min_update_interval_ms: i64,
     /// Deduplication cooldown (seconds) before re-querying connectors for the same entity (`15..=600`, default `300`).
     pub prefetch_cooldown_secs: u64,
+    /// Minimum dwell time (seconds) before an anchored long-term theme can shift (`0..=600`, default `60`).
+    pub long_term_theme_min_dwell_secs: u64,
+    /// Consecutive divergent batches required to promote a new long-term theme (`1..=6`, default `2`).
+    pub long_term_theme_confirmations: u32,
 }
 
 impl Default for RuntimeBrainTuning {
@@ -243,6 +249,8 @@ impl Default for RuntimeBrainTuning {
             block_coalesce_window_ms: 4_000,
             adhd_reel_min_update_interval_ms: 8_000,
             prefetch_cooldown_secs: 300,
+            long_term_theme_min_dwell_secs: 60,
+            long_term_theme_confirmations: 2,
         }
     }
 }
@@ -262,6 +270,8 @@ impl RuntimeBrainTuning {
             block_coalesce_window_ms: 2_500,
             adhd_reel_min_update_interval_ms: 3_000,
             prefetch_cooldown_secs: 60,
+            long_term_theme_min_dwell_secs: 20,
+            long_term_theme_confirmations: 1,
         }
     }
 
@@ -278,6 +288,8 @@ impl RuntimeBrainTuning {
             block_coalesce_window_ms: 3_000,
             adhd_reel_min_update_interval_ms: 2_500,
             prefetch_cooldown_secs: 45,
+            long_term_theme_min_dwell_secs: 30,
+            long_term_theme_confirmations: 1,
         }
     }
 
@@ -294,6 +306,8 @@ impl RuntimeBrainTuning {
             block_coalesce_window_ms: 6_000,
             adhd_reel_min_update_interval_ms: 12_000,
             prefetch_cooldown_secs: 300,
+            long_term_theme_min_dwell_secs: 120,
+            long_term_theme_confirmations: 3,
         }
     }
 
@@ -312,6 +326,8 @@ impl RuntimeBrainTuning {
                 .adhd_reel_min_update_interval_ms
                 .clamp(0, 30_000),
             prefetch_cooldown_secs: self.prefetch_cooldown_secs.clamp(5, 600),
+            long_term_theme_min_dwell_secs: self.long_term_theme_min_dwell_secs.clamp(0, 600),
+            long_term_theme_confirmations: self.long_term_theme_confirmations.clamp(1, 6),
         }
     }
 }
@@ -415,6 +431,8 @@ impl Default for BrainConfig {
             block_coalesce_window_ms: 4_000,
             adhd_reel_min_update_interval_ms: 8_000,
             prefetch_cooldown_secs: 300,
+            long_term_theme_min_dwell_secs: 60,
+            long_term_theme_confirmations: 2,
         }
     }
 }
@@ -545,6 +563,8 @@ impl MimirConfig {
             block_coalesce_window_ms: self.brain.block_coalesce_window_ms,
             adhd_reel_min_update_interval_ms: self.brain.adhd_reel_min_update_interval_ms,
             prefetch_cooldown_secs: self.brain.prefetch_cooldown_secs,
+            long_term_theme_min_dwell_secs: self.brain.long_term_theme_min_dwell_secs,
+            long_term_theme_confirmations: self.brain.long_term_theme_confirmations,
         }
         .sanitized()
     }
@@ -562,5 +582,7 @@ impl MimirConfig {
         self.brain.block_coalesce_window_ms = clean.block_coalesce_window_ms;
         self.brain.adhd_reel_min_update_interval_ms = clean.adhd_reel_min_update_interval_ms;
         self.brain.prefetch_cooldown_secs = clean.prefetch_cooldown_secs;
+        self.brain.long_term_theme_min_dwell_secs = clean.long_term_theme_min_dwell_secs;
+        self.brain.long_term_theme_confirmations = clean.long_term_theme_confirmations;
     }
 }

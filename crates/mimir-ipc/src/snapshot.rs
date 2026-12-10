@@ -202,6 +202,10 @@ impl SnapshotReducer {
                 self.snapshot.adhd_reel = reel.clone();
                 *changed = true;
             }
+            BrainEvent::ConversationStateUpdated(state) => {
+                self.snapshot.conversation_state = state.clone();
+                *changed = true;
+            }
             BrainEvent::InterpretationNote { summary, .. } => {
                 Self::push_bounded(
                     &mut self.snapshot.interpretations,
