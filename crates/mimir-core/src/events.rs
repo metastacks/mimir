@@ -1,3 +1,4 @@
+use crate::config::RuntimeAudioTuning;
 use crate::guard_types::{GuardedText, RedactionKind};
 use crate::ids::{EventId, InteractionId, PromptId, SessionId, UtteranceId};
 use serde::{Deserialize, Serialize};
@@ -479,13 +480,19 @@ pub enum MenuBarState {
     MicError,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum UiCommand {
     SetVisibility { open: bool, mini_mode: bool },
     SetPinned { pinned: bool },
     SetPrivacyPause { paused: bool },
     SetScreenShareSafe { enabled: bool },
     SelectMicrophone { device_uid: String },
+    /// Live-update acoustic VAD, endpointing, AGC, and streaming-partial tuning
+    /// in `mimird` without restarting; when `persist` is `true`, also saves to `config.toml`.
+    UpdateAudioTuning {
+        tuning: RuntimeAudioTuning,
+        persist: bool,
+    },
     SubmitTextPrompt { raw_text: String },
     ResolveUserPrompt {
         prompt_id: PromptId,
@@ -560,6 +567,9 @@ pub struct UiSnapshot {
     pub shield_notices: Vec<String>,
     /// Active in-line / floating prompt awaiting user resolution, if any.
     pub active_prompt: Option<UserPromptRequest>,
+    /// Active runtime audio/VAD/STT tuning parameters (hydrated across reconnects).
+    #[serde(default)]
+    pub audio_tuning: RuntimeAudioTuning,
 }
 
 impl Default for UiSnapshot {
@@ -580,6 +590,7 @@ impl Default for UiSnapshot {
             assistant_replies: Vec::new(),
             shield_notices: Vec::new(),
             active_prompt: None,
+            audio_tuning: RuntimeAudioTuning::default(),
         }
     }
 }
@@ -598,6 +609,8 @@ pub enum MimirEvent {
         outcome: ActionOutcome,
     },
     MenuBarChanged(MenuBarState),
+    /// Emitted by `mimird` whenever live audio/VAD/STT tuning parameters are loaded or updated.
+    AudioTuningUpdated(RuntimeAudioTuning),
     Ui(UiCommand),
 }
 

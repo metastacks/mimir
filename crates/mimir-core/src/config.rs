@@ -31,6 +31,9 @@ pub struct AudioConfig {
     pub max_utterance_ms: u32,
     pub speech_start_threshold: f32,
     pub speech_end_threshold: f32,
+    pub vad_floor_rms: f32,
+    pub vad_snr_min: f32,
+    pub speech_start_frames: u32,
     pub audio_retention_days: u32,
     pub transcript_retention_days: u32,
     pub opus_bitrate_bps: i32,
@@ -43,6 +46,128 @@ pub struct SttConfig {
     pub model_dir: Option<PathBuf>,
     pub unload_after_idle_mins: Option<u32>,
     pub custom_vocabulary: Vec<String>,
+    pub agc_max_gain: f32,
+    pub partial_stride_ms: u32,
+}
+
+/// Live-adjustable acoustic VAD, endpointing, AGC, and streaming-partial tuning
+/// parameters (`SPEC-01`, `SPEC-07`).
+///
+/// Defaults match the verified `mimir-eval` baseline bit-for-bit; runtime UI
+/// changes apply immediately in `mimird` without restart and can optionally be
+/// persisted to `config.toml`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RuntimeAudioTuning {
+    /// Hard Stage-0 noise-gate floor in linear RMS (default `0.012` ≈ `-38.4 dBFS`).
+    pub vad_floor_rms: f32,
+    /// Minimum SNR ratio above adaptive room noise floor (default `3.0`).
+    pub vad_snr_min: f32,
+    /// VAD probability threshold to start speech (onset hysteresis, default `0.55`).
+    pub speech_start_threshold: f32,
+    /// VAD probability threshold to keep speech active (continuation hysteresis, default `0.35`).
+    pub speech_end_threshold: f32,
+    /// Consecutive voiced 32 ms frames required to trigger speech onset (default `5` = `160 ms`).
+    pub speech_start_frames: u32,
+    /// Endpointing hangover timeout in ms before finalizing after silence (default `600 ms`).
+    pub hangover_silence_ms: u32,
+    /// Max automatic gain boost applied to quiet desk speech before Whisper (default `4.0×`).
+    pub agc_max_gain: f32,
+    /// Live streaming partial update interval in ms (`0` = disabled, default `1200 ms`).
+    pub partial_stride_ms: u32,
+}
+
+impl Default for RuntimeAudioTuning {
+    fn default() -> Self {
+        Self {
+            vad_floor_rms: 0.012,
+            vad_snr_min: 3.0,
+            speech_start_threshold: 0.55,
+            speech_end_threshold: 0.35,
+            speech_start_frames: 5,
+            hangover_silence_ms: 600,
+            agc_max_gain: 4.0,
+            partial_stride_ms: 1_200,
+        }
+    }
+}
+
+impl RuntimeAudioTuning {
+    /// Preset for quiet desk-distance speech right above the room noise floor.
+    pub fn preset_soft_desk() -> Self {
+        Self {
+            vad_floor_rms: 0.006,
+            vad_snr_min: 2.0,
+            speech_start_threshold: 0.35,
+            speech_end_threshold: 0.15,
+            speech_start_frames: 3,
+            hangover_silence_ms: 1_100,
+            agc_max_gain: 5.5,
+            partial_stride_ms: 1_000,
+        }
+    }
+
+    /// Preset for deliberate, conversational speech with longer mid-sentence pauses.
+    pub fn preset_long_thoughts() -> Self {
+        Self {
+            vad_floor_rms: 0.008,
+            vad_snr_min: 2.2,
+            speech_start_threshold: 0.40,
+            speech_end_threshold: 0.18,
+            speech_start_frames: 4,
+            hangover_silence_ms: 1_500,
+            agc_max_gain: 4.5,
+            partial_stride_ms: 1_000,
+        }
+    }
+
+    /// Preset for noisy rooms or loud external speaker bleed.
+    pub fn preset_noisy_room() -> Self {
+        Self {
+            vad_floor_rms: 0.016,
+            vad_snr_min: 3.5,
+            speech_start_threshold: 0.60,
+            speech_end_threshold: 0.40,
+            speech_start_frames: 6,
+            hangover_silence_ms: 550,
+            agc_max_gain: 3.0,
+            partial_stride_ms: 1_400,
+        }
+    }
+
+    /// Returns a clamped copy obeying safe acoustic and hysteresis invariants
+    /// (`speech_end_threshold <= speech_start_threshold`).
+    pub fn sanitized(&self) -> Self {
+        let vad_floor_rms = self.vad_floor_rms.clamp(0.002, 0.040);
+        let vad_snr_min = self.vad_snr_min.clamp(1.2, 6.0);
+        let speech_start_threshold = self.speech_start_threshold.clamp(0.15, 0.90);
+        let speech_end_threshold = self
+            .speech_end_threshold
+            .clamp(0.05, speech_start_threshold);
+        let speech_start_frames = self.speech_start_frames.clamp(2, 15);
+        let hangover_silence_ms = self.hangover_silence_ms.clamp(250, 3_000);
+        let agc_max_gain = self.agc_max_gain.clamp(1.0, 8.0);
+        let partial_stride_ms = if self.partial_stride_ms == 0 {
+            0
+        } else {
+            self.partial_stride_ms.clamp(400, 4_000)
+        };
+        Self {
+            vad_floor_rms,
+            vad_snr_min,
+            speech_start_threshold,
+            speech_end_threshold,
+            speech_start_frames,
+            hangover_silence_ms,
+            agc_max_gain,
+            partial_stride_ms,
+        }
+    }
+
+    /// Converts `vad_floor_rms` into dBFS (e.g. `0.012 -> -38.4`).
+    pub fn vad_floor_dbfs(&self) -> f32 {
+        20.0 * self.vad_floor_rms.max(1e-6).log10()
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -112,6 +237,9 @@ impl Default for AudioConfig {
             max_utterance_ms: 30_000,
             speech_start_threshold: 0.55,
             speech_end_threshold: 0.35,
+            vad_floor_rms: 0.012,
+            vad_snr_min: 3.0,
+            speech_start_frames: 5,
             audio_retention_days: 14,
             transcript_retention_days: 90,
             opus_bitrate_bps: 20_000,
@@ -131,6 +259,8 @@ impl Default for SttConfig {
                 "Obsidian".to_string(),
                 "Dioxus".to_string(),
             ],
+            agc_max_gain: 4.0,
+            partial_stride_ms: 1_200,
         }
     }
 }
@@ -247,5 +377,33 @@ impl MimirConfig {
         let serialized = toml::to_string_pretty(self)?;
         std::fs::write(path, serialized)?;
         Ok(())
+    }
+
+    /// Extracts the current runtime-tunable audio/VAD/STT parameters.
+    pub fn runtime_audio_tuning(&self) -> RuntimeAudioTuning {
+        RuntimeAudioTuning {
+            vad_floor_rms: self.audio.vad_floor_rms,
+            vad_snr_min: self.audio.vad_snr_min,
+            speech_start_threshold: self.audio.speech_start_threshold,
+            speech_end_threshold: self.audio.speech_end_threshold,
+            speech_start_frames: self.audio.speech_start_frames,
+            hangover_silence_ms: self.audio.hangover_silence_ms,
+            agc_max_gain: self.stt.agc_max_gain,
+            partial_stride_ms: self.stt.partial_stride_ms,
+        }
+        .sanitized()
+    }
+
+    /// Writes sanitized runtime audio/VAD/STT tuning values back into `self`.
+    pub fn apply_runtime_audio_tuning(&mut self, tuning: &RuntimeAudioTuning) {
+        let clean = tuning.sanitized();
+        self.audio.vad_floor_rms = clean.vad_floor_rms;
+        self.audio.vad_snr_min = clean.vad_snr_min;
+        self.audio.speech_start_threshold = clean.speech_start_threshold;
+        self.audio.speech_end_threshold = clean.speech_end_threshold;
+        self.audio.speech_start_frames = clean.speech_start_frames;
+        self.audio.hangover_silence_ms = clean.hangover_silence_ms;
+        self.stt.agc_max_gain = clean.agc_max_gain;
+        self.stt.partial_stride_ms = clean.partial_stride_ms;
     }
 }

@@ -114,6 +114,12 @@ impl SttCoordinator {
         *self.engine.write().expect("stt lock poisoned") = new_engine;
     }
 
+    /// Live-applies runtime AGC and streaming partial stride tuning to the active STT engine.
+    pub fn apply_runtime_tuning(&self, tuning: &mimir_core::RuntimeAudioTuning) {
+        let engine = self.engine.read().expect("stt lock poisoned").clone();
+        engine.apply_runtime_tuning(tuning);
+    }
+
     pub fn active_engine_id(&self) -> String {
         self.engine.read().expect("stt lock poisoned").id().to_string()
     }
@@ -554,6 +560,13 @@ pub fn trim_leading_dead_air(pcm_16k: &[f32]) -> &[f32] {
 /// so soft speech gains crispness without distorting louder voices or boosting
 /// pure silence.
 pub fn apply_gentle_speech_agc(pcm: &[f32]) -> Vec<f32> {
+    apply_gentle_speech_agc_with_max_gain(pcm, 4.0)
+}
+
+/// Same as [`apply_gentle_speech_agc`] with a runtime-configurable maximum gain
+/// multiplier (`1.0..=8.0`).
+pub fn apply_gentle_speech_agc_with_max_gain(pcm: &[f32], max_gain: f32) -> Vec<f32> {
+    let max_gain = max_gain.clamp(1.0, 8.0);
     let mut active_sq = 0.0f64;
     let mut active_n = 0usize;
     let mut peak = 0.0f32;
@@ -571,7 +584,7 @@ pub fn apply_gentle_speech_agc(pcm: &[f32]) -> Vec<f32> {
         return pcm.to_vec();
     }
     let active_rms = (active_sq / active_n as f64).sqrt() as f32;
-    let target_gain = (0.06 / active_rms.max(1e-4)).clamp(1.0, 4.0);
+    let target_gain = (0.06 / active_rms.max(1e-4)).clamp(1.0, max_gain);
     let safe_gain = target_gain.min(0.85 / peak);
     if (safe_gain - 1.0).abs() < 0.02 {
         return pcm.to_vec();
@@ -585,7 +598,7 @@ pub fn apply_gentle_speech_agc(pcm: &[f32]) -> Vec<f32> {
 pub mod whisper_local {
     use super::*;
     use crate::spoken_language_gate::PortableSpokenLanguageGate;
-    use std::sync::atomic::{AtomicI64, Ordering};
+    use std::sync::atomic::{AtomicI64, AtomicU32, Ordering};
     use std::sync::Mutex;
     use std::time::{SystemTime, UNIX_EPOCH};
     use transcribe_rs::whisper_cpp::{WhisperEngine, WhisperInferenceParams, WhisperLoadParams};
@@ -632,6 +645,8 @@ pub mod whisper_local {
         last_used_ms: Arc<AtomicI64>,
         partial_buffers: Arc<Mutex<HashMap<String, PartialAccum>>>,
         partial_gate: PortableSpokenLanguageGate,
+        agc_max_gain_x100: Arc<AtomicU32>,
+        partial_stride_ms: Arc<AtomicU32>,
     }
 
     impl WhisperLocalSttEngine {
@@ -646,6 +661,8 @@ pub mod whisper_local {
                 last_used_ms: Arc::new(AtomicI64::new(0)),
                 partial_buffers: Arc::new(Mutex::new(HashMap::new())),
                 partial_gate: PortableSpokenLanguageGate::new(),
+                agc_max_gain_x100: Arc::new(AtomicU32::new(400)),
+                partial_stride_ms: Arc::new(AtomicU32::new(1_200)),
             })
         }
 
@@ -691,6 +708,11 @@ pub mod whisper_local {
             utterance_id: &UtteranceId,
             pcm_16k: &[f32],
         ) -> Result<Option<String>> {
+            let stride_ms = self.partial_stride_ms.load(Ordering::Relaxed);
+            if stride_ms == 0 {
+                return Ok(None);
+            }
+            let stride_samples = ((stride_ms as usize) * 16).max(PARTIAL_DECODE_STRIDE_SAMPLES / 3);
             let now = unix_ms_now();
             let snapshot_pcm = {
                 let mut map = self.partial_buffers.lock().expect("partial_buffers mutex");
@@ -721,7 +743,7 @@ pub mod whisper_local {
                 if !is_new {
                     entry.samples_since_decode += pcm_16k.len();
                 }
-                if entry.samples_since_decode >= PARTIAL_DECODE_STRIDE_SAMPLES {
+                if entry.samples_since_decode >= stride_samples {
                     entry.samples_since_decode = 0;
                     Some(entry.pcm.clone())
                 } else {
@@ -737,7 +759,8 @@ pub mod whisper_local {
             if duration_ms < 500 || self.partial_gate.classify(trimmed) == SpokenLanguageDecision::NonSpeech {
                 return Ok(None);
             }
-            let boosted = apply_gentle_speech_agc(trimmed);
+            let max_gain = self.agc_max_gain_x100.load(Ordering::Relaxed) as f32 / 100.0;
+            let boosted = apply_gentle_speech_agc_with_max_gain(trimmed, max_gain);
             let engine_arc = self.engine.clone();
             let model_path = self.model_path.clone();
             let last_used = self.last_used_ms.clone();
@@ -788,7 +811,8 @@ pub mod whisper_local {
                 map.remove(utterance_id.as_str());
             }
             let t0 = std::time::Instant::now();
-            let trimmed = apply_gentle_speech_agc(trim_leading_dead_air(full_pcm_16k));
+            let max_gain = self.agc_max_gain_x100.load(Ordering::Relaxed) as f32 / 100.0;
+            let trimmed = apply_gentle_speech_agc_with_max_gain(trim_leading_dead_air(full_pcm_16k), max_gain);
             let prompt = (!hint_vocab.is_empty()).then(|| hint_vocab.join(", "));
             let engine_arc = self.engine.clone();
             let model_path = self.model_path.clone();
@@ -847,6 +871,14 @@ pub mod whisper_local {
                 }
             }
             false
+        }
+
+        fn apply_runtime_tuning(&self, tuning: &mimir_core::RuntimeAudioTuning) {
+            let clean = tuning.sanitized();
+            self.agc_max_gain_x100
+                .store((clean.agc_max_gain * 100.0).round() as u32, Ordering::Relaxed);
+            self.partial_stride_ms
+                .store(clean.partial_stride_ms, Ordering::Relaxed);
         }
     }
 }
