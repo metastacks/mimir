@@ -835,6 +835,18 @@ pub fn launch_menubar_hud(
 ) {
 }
 
+/// Headless fallback when built without the `desktop-shell` GUI feature (e.g., Linux CI / WOPR sandboxes).
+#[cfg(not(feature = "desktop-shell"))]
+pub fn launch_menubar_hud_with_snapshot(
+    _bus: EventBus,
+    _width: u32,
+    _height: u32,
+    _start_pinned: bool,
+    _available_mics: Vec<String>,
+    _initial_snapshot: Option<UiSnapshot>,
+) {
+}
+
 /// Places the Popover HUD cleanly in the top-right corner of the active monitor.
 #[cfg(feature = "desktop-shell")]
 fn position_hud_top_right(win: &dioxus::desktop::DesktopContext, full_width: u32) {
