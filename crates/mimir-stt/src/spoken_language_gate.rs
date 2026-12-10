@@ -25,7 +25,15 @@
 //!    across the pitch search range. Densely voiced speech and the
 //!    deterministic voiced-tone/DC fixtures the harness pipes through the
 //!    coordinator land here, **or**
-//! 2. **spoken-language structure**: all of
+//! 2. **strongly voiced close-mic speech**: at least 64 ms of active audio,
+//!    mean normalized pitch-range autocorrelation `>= 0.70`, voiced-frame
+//!    fraction `>= 0.65`, and envelope p90/p10 dynamic range `>= 11.5 dB`.
+//!    Close-mic / bass-warm voices on modern laptop microphones often sit
+//!    below the 250 Hz telephone centroid cutoff (`175–220 Hz`) yet stay well
+//!    above every adversarial noise class (ESC-50 bells/vacuums peak at
+//!    `0.63–0.66` harmonicity with compressed `<= 10.6 dB` dynamics;
+//!    breathing/knocks sit at `0.30–0.41`), **or**
+//! 3. **spoken-language structure**: all of
 //!    - **telephone-band spectrum** — energy-weighted spectral centroid
 //!      `>= 250 Hz`. Vocal-tract formants push speech energy into
 //!      300–3400 Hz; ESC-50 breathing (centroids 163–177 Hz) and door knocks
@@ -101,9 +109,17 @@ const SPECTRUM_BINS: usize = 64;
 const SPECTRUM_MIN_HZ: f32 = 60.0;
 const SPECTRUM_MAX_HZ: f32 = 7_500.0;
 
-// Decision thresholds (fitted against the pinned `mimir-eval` corpus).
+// Decision thresholds (fitted against the pinned `mimir-eval` corpus + real
+// close-mic laptop speech).
 /// Branch 1 — sustained periodicity: dense voicing / deterministic tones.
 const SUSTAINED_HARMONICITY: f32 = 0.85;
+/// Branch 1b — strongly voiced close-mic / bass-warm human speech whose
+/// energy-weighted spectral centroid may sit below 250 Hz (`175–220 Hz`) yet
+/// remains cleanly separated from steady tonal/mechanical noise (bells,
+/// vacuums) and broadband/impulsive noise (breathing, knocks).
+const VOICED_SPEECH_HARMONICITY_MIN: f32 = 0.70;
+const VOICED_SPEECH_FRACTION_MIN: f32 = 0.65;
+const VOICED_SPEECH_DYNAMICS_MIN_DB: f32 = 11.5;
 /// Branch 2 — spoken-band spectrum: minimum energy-weighted centroid.
 const SPECTRAL_CENTROID_MIN_HZ: f32 = 250.0;
 /// Branch 2 — syllabic amplitude dynamics: minimum envelope p90/p10 range.
@@ -352,6 +368,14 @@ impl SpokenLanguageGate for PortableSpokenLanguageGate {
         let f = analyze(pcm_16k);
         // Branch 1: sustained periodicity — dense voicing / tones.
         if f.mean_harmonicity >= SUSTAINED_HARMONICITY {
+            return SpokenLanguageDecision::Spoken;
+        }
+        // Branch 1b: strongly voiced close-mic / bass-warm human speech.
+        if f.active_frames >= MIN_ACTIVE_FRAMES
+            && f.mean_harmonicity >= VOICED_SPEECH_HARMONICITY_MIN
+            && f.voiced_fraction >= VOICED_SPEECH_FRACTION_MIN
+            && f.envelope_dynamic_range_db >= VOICED_SPEECH_DYNAMICS_MIN_DB
+        {
             return SpokenLanguageDecision::Spoken;
         }
         // Branch 2: spoken-language structure — formant-band spectrum,
@@ -626,5 +650,51 @@ mod tests {
         let a = analyze(&pcm);
         let b = analyze(&pcm);
         assert_eq!(a, b);
+    }
+
+    /// Regression test: close-mic male voices on a MacBook Pro mic carry strong
+    /// fundamental/bass warmth (`spectral_centroid_hz ~ 180-220 Hz`, below the
+    /// 250 Hz telephone-band cutoff) and moderate-to-high harmonicity
+    /// (`0.75-0.84`, below the 0.85 pure-tone branch) with high voiced-frame
+    /// density (`>= 0.80`) and syllabic dynamics (`~12-16 dB`). Stage-2 MUST
+    /// classify these as `Spoken` rather than dropping real speech.
+    #[test]
+    fn close_mic_low_centroid_male_speech_is_accepted() {
+        let mut rng = DeterministicNoise::new(0xC105_E11C);
+        let mut phase_acc = 0.0f32;
+        let pcm: Vec<f32> = (0..16_000 * 2_500 / 1_000)
+            .map(|i| {
+                let t = i as f32 / 16_000.0;
+                // Natural ~3.5 Hz syllabic cadence with ~13-14 dB dynamic range.
+                let env = 0.58 + 0.42 * (2.0 * std::f32::consts::PI * 3.5 * t).sin();
+                // Natural pitch intonation (105..135 Hz) + light consonant frication
+                // so mean harmonicity sits around ~0.77-0.82 (matching real MacBook Pro
+                // close-mic speech rather than a static oscillator).
+                let f0 = 120.0 + 15.0 * (2.0 * std::f32::consts::PI * 1.4 * t).sin();
+                phase_acc += 2.0 * std::f32::consts::PI * f0 / 16_000.0;
+                let voiced = 1.0 * phase_acc.sin()
+                    + 0.45 * (2.0 * phase_acc).sin()
+                    + 0.18 * (3.0 * phase_acc).sin()
+                    + 0.08 * (4.0 * phase_acc).sin();
+                let aspiration = 0.65 * rng.next_f32();
+                0.08 * env * (voiced + aspiration)
+            })
+            .collect();
+        let f = analyze(&pcm);
+        assert!(
+            f.spectral_centroid_hz < SPECTRAL_CENTROID_MIN_HZ,
+            "fixture must reproduce low-centroid (<250 Hz) close-mic speech, got {:.1} Hz",
+            f.spectral_centroid_hz
+        );
+        assert!(
+            f.mean_harmonicity < SUSTAINED_HARMONICITY,
+            "fixture must sit below the 0.85 pure-periodicity branch, got {:.3}",
+            f.mean_harmonicity
+        );
+        assert_eq!(
+            PortableSpokenLanguageGate::new().classify(&pcm),
+            SpokenLanguageDecision::Spoken,
+            "close-mic male speech should pass Stage-2: {f:?}"
+        );
     }
 }

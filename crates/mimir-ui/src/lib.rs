@@ -29,9 +29,10 @@ use dioxus::desktop::{
 #[cfg(feature = "desktop-shell")]
 use dioxus::prelude::*;
 use mimir_core::{
-    AddressingClass, AdhdContextReel, AudioEvent, BrainEvent, ContextMode, EventBus, GuardEvent,
-    GuardedText, InteractionId, MenuBarState, MimirEvent, RedactionKind, SituationalContext,
-    SkillEvent, TranscriptEvent, UiCommand, UserPromptRequest, UtteranceId,
+    AddressingClass, AdhdContextReel, AudioEvent, BrainEvent, ContextMode, EventBus, EventId,
+    GuardEvent, GuardedText, InteractionId, MenuBarState, MimirEvent, RedactionKind,
+    SituationalContext, SkillEvent, TranscriptEvent, UiCommand, UiSnapshot, UserPromptRequest,
+    UtteranceId,
 };
 #[cfg(feature = "desktop-shell")]
 use mimir_core::MuteState;
@@ -425,6 +426,92 @@ impl HudStateModel {
         self.follow_live_edge = true;
     }
 
+    /// v1.1 (`ADR-009`, `REQ-IPC-02`, `AC-057`): Hydrate the HUD model directly
+    /// from the `mimird` daemon's `UiSnapshot` on attach/restart so reopening
+    /// the ephemeral client immediately shows the live mic, context, shield
+    /// notices, transcript timeline, notes, context cards, and replies.
+    pub fn hydrate_from_snapshot(&mut self, snap: &UiSnapshot) {
+        self.context = snap.context.clone();
+        if !snap.active_mic_name.is_empty() {
+            self.active_mic_name = snap.active_mic_name.clone();
+        }
+        self.privacy_paused = snap.privacy_paused;
+        self.is_speech_active = snap.is_speech_active;
+        self.adhd_reel = snap.adhd_reel.clone();
+        self.active_prompt = snap.active_prompt.clone();
+
+        self.shield_notices.clear();
+        for notice in &snap.shield_notices {
+            self.shield_notices.push_back(notice.clone());
+        }
+
+        self.skill_pills.clear();
+        for pill in &snap.skill_pills {
+            self.skill_pills.push_back(SkillPillRow {
+                skill_id: pill.skill_id.clone(),
+                summary: pill.summary.clone(),
+            });
+        }
+
+        let base_ts = snap.updated_at_ms.max(1);
+        for (idx, row) in snap.transcript_rows.iter().enumerate() {
+            let ts = base_ts.saturating_sub(((snap.transcript_rows.len() - idx) as i64) * 500);
+            if row.is_partial {
+                self.apply_event(MimirEvent::Transcript(TranscriptEvent::Partial {
+                    utterance_id: row.utterance_id.clone(),
+                    text: row.text.clone(),
+                    confirmed_prefix: GuardedText::default(),
+                    volatile_tail: row.text.clone(),
+                    revision: 1,
+                    emitted_at_ms: ts,
+                }));
+            } else {
+                self.apply_event(MimirEvent::Transcript(TranscriptEvent::Final {
+                    utterance_id: row.utterance_id.clone(),
+                    text: row.text.clone(),
+                    quarantined_secret: row.text.has_redactions(),
+                    language: "en".to_string(),
+                    words: Vec::new(),
+                    started_at_ms: ts,
+                    ended_at_ms: ts,
+                    audio_path: None,
+                    engine_id: "hydrated-snapshot".to_string(),
+                    inference_ms: 0,
+                }));
+            }
+        }
+
+        for note in &snap.interpretations {
+            self.apply_event(MimirEvent::Brain(BrainEvent::InterpretationNote {
+                id: EventId::new(),
+                timestamp_ms: base_ts,
+                utterance_ids: Vec::new(),
+                summary: note.clone(),
+                extracted_entities: Vec::new(),
+                triggered_searches: Vec::new(),
+            }));
+        }
+
+        if !snap.context_cards.is_empty() {
+            self.apply_event(MimirEvent::Brain(BrainEvent::ContextItemsSurfaced {
+                topic: "Hydrated".to_string(),
+                utterance_ids: Vec::new(),
+                items: snap.context_cards.clone(),
+            }));
+        }
+
+        for reply in &snap.assistant_replies {
+            self.apply_event(MimirEvent::Brain(BrainEvent::AssistantResponseComplete {
+                interaction_id: InteractionId::new(),
+                markdown: reply.clone(),
+                citations: Vec::new(),
+                proposed_actions: Vec::new(),
+            }));
+        }
+
+        self.recompute_menubar_state();
+    }
+
     /// Rail mode for a freshly arriving utterance: context-derived, upgraded to
     /// `To Mimir` when its addressing classification is already known.
     fn utterance_mode(&self, utterance_id: &UtteranceId) -> TimelineMode {
@@ -748,6 +835,18 @@ pub fn launch_menubar_hud(
 ) {
 }
 
+/// Headless fallback when built without the `desktop-shell` GUI feature (e.g., Linux CI / WOPR sandboxes).
+#[cfg(not(feature = "desktop-shell"))]
+pub fn launch_menubar_hud_with_snapshot(
+    _bus: EventBus,
+    _width: u32,
+    _height: u32,
+    _start_pinned: bool,
+    _available_mics: Vec<String>,
+    _initial_snapshot: Option<UiSnapshot>,
+) {
+}
+
 /// Places the Popover HUD cleanly in the top-right corner of the active monitor.
 #[cfg(feature = "desktop-shell")]
 fn position_hud_top_right(win: &dioxus::desktop::DesktopContext, full_width: u32) {
@@ -806,6 +905,21 @@ pub fn launch_menubar_hud(
     start_pinned: bool,
     available_mics: Vec<String>,
 ) {
+    launch_menubar_hud_with_snapshot(bus, width, height, start_pinned, available_mics, None);
+}
+
+/// Launches the Dioxus 0.7 macOS Menu Bar + Top-Right Popover HUD (`SPEC-07`),
+/// pre-hydrating [`HudStateModel`] from an optional `mimird` [`UiSnapshot`]
+/// before subscribing to live `EventBus` deltas (`ADR-009`, `AC-057`).
+#[cfg(feature = "desktop-shell")]
+pub fn launch_menubar_hud_with_snapshot(
+    bus: EventBus,
+    width: u32,
+    height: u32,
+    start_pinned: bool,
+    available_mics: Vec<String>,
+    initial_snapshot: Option<UiSnapshot>,
+) {
     let window_builder = WindowBuilder::new()
         .with_title("Mimir")
         .with_decorations(false)
@@ -825,15 +939,29 @@ pub fn launch_menubar_hud(
 
     dioxus::LaunchBuilder::desktop()
         .with_cfg(cfg)
-        .with_context((bus, width, height, start_pinned, available_mics))
+        .with_context((
+            bus,
+            width,
+            height,
+            start_pinned,
+            available_mics,
+            initial_snapshot,
+        ))
         .launch(MimirHudApp);
 }
 
 #[cfg(feature = "desktop-shell")]
 #[component]
 fn MimirHudApp() -> Element {
-    let (bus, full_width, full_height, start_pinned, available_mics) =
-        use_context::<(EventBus, u32, u32, bool, Vec<String>)>();
+    let (bus, full_width, full_height, start_pinned, available_mics, initial_snapshot) =
+        use_context::<(
+            EventBus,
+            u32,
+            u32,
+            bool,
+            Vec<String>,
+            Option<UiSnapshot>,
+        )>();
     let win = use_window();
 
     let mut hud = use_signal(|| {
@@ -845,11 +973,41 @@ fn MimirHudApp() -> Element {
         if let Some(first_mic) = available_mics.first() {
             m.active_mic_name = first_mic.clone();
         }
+        if let Some(ref snap) = initial_snapshot {
+            m.hydrate_from_snapshot(snap);
+        }
         m
     });
     let mut input_draft = use_signal(String::new);
     let mut show_test_bar = use_signal(|| false);
     let mut last_shown_at = use_signal(std::time::Instant::now);
+
+    // v1.1 (`REQ-UI-12`): pin Zone 2's scroll viewport to the live edge whenever
+    // new timeline blocks/tokens arrive while `follow_live_edge` is armed.
+    {
+        let win_scroll = win.clone();
+        use_effect(move || {
+            let snap = hud.read();
+            let should_scroll = snap.visible && !snap.mini_mode && snap.follow_live_edge;
+            let _rev = snap.render_revision;
+            let _len = snap.timeline.len();
+            let _last_tail = snap.timeline.back().map(|b| {
+                (
+                    b.utterances.len(),
+                    b.assistant_replies
+                        .last()
+                        .map(|r| r.streamed_text.len())
+                        .unwrap_or(0),
+                )
+            });
+            drop(snap);
+            if should_scroll {
+                let _ = win_scroll.webview.evaluate_script(
+                    "requestAnimationFrame(() => { const el = document.getElementById('mimir-zone2-scroll'); if (el) { el.scrollTop = el.scrollHeight; } });",
+                );
+            }
+        });
+    }
 
     // Initialize native menu bar icon + native dropdown menu (`tray-icon` + `muda`),
     // keeping `Menu` and all `MenuItem`s alive for the entire app lifetime so macOS
@@ -1305,6 +1463,7 @@ fn MimirHudApp() -> Element {
             //    Tinted Inset running summaries (`SPEC-07` §5.1, `REQ-UI-09`–`REQ-UI-12`) ──
             if !snap.mini_mode {
                 div {
+                    id: "mimir-zone2-scroll",
                     style: "flex: 1; overflow-y: auto; padding: 8px 10px 2px 8px; display: flex; flex-direction: column; gap: 7px; font-size: 12.5px;",
                     onwheel: move |evt| {
                         // v1.1 (`REQ-UI-12`): scrolling up releases smart auto-scroll.
@@ -1481,10 +1640,15 @@ fn MimirHudApp() -> Element {
 
                 // `↓ Jump to live` cue once the user scrolls away from the live edge (`REQ-UI-12`).
                 if !snap.follow_live_edge && !snap.timeline.is_empty() {
-                    a {
-                        href: "#mimir-live-edge",
-                        onclick: move |_| {
-                            hud.write().jump_to_live();
+                    button {
+                        onclick: {
+                            let win_jump = win.clone();
+                            move |_| {
+                                hud.write().jump_to_live();
+                                let _ = win_jump.webview.evaluate_script(
+                                    "requestAnimationFrame(() => { const el = document.getElementById('mimir-zone2-scroll'); if (el) { el.scrollTop = el.scrollHeight; } });",
+                                );
+                            }
                         },
                         style: "margin: 2px 10px 4px 58px; align-self: flex-start; background: rgba(56, 189, 248, 0.18); \
                                 color: #7dd3fc; border: 1px solid rgba(56, 189, 248, 0.35); border-radius: 999px; \
@@ -2052,5 +2216,52 @@ mod tests {
             reason: DiscardReason::HallucinationFiltered,
         }));
         assert!(hud.timeline.is_empty(), "empty block removed from the rail");
+    }
+
+    /// `AC-057`: re-attaching an ephemeral client hydrates `HudStateModel`
+    /// directly from `mimird`'s `UiSnapshot` (mic, context, privacy pause,
+    /// existing transcript timeline, notes, and assistant replies).
+    #[test]
+    fn hydrates_timeline_mic_and_context_from_daemon_snapshot_ac057() {
+        let mut hud = HudStateModel {
+            visible: true,
+            ..Default::default()
+        };
+        let uid = UtteranceId::new();
+        let snap = UiSnapshot {
+            revision: 7,
+            updated_at_ms: 500_000,
+            active_mic_name: "MacBook Pro Microphone".to_string(),
+            privacy_paused: false,
+            transcript_rows: vec![mimir_core::TranscriptRowSnapshot {
+                utterance_id: uid,
+                badge: "You".to_string(),
+                text: GuardedText::__new_from_speech_guard(
+                    "Hey Mimir, check my calendar".to_string(),
+                    Vec::new(),
+                ),
+                is_partial: false,
+            }],
+            interpretations: vec!["Checking calendar".to_string()],
+            assistant_replies: vec!["Next meeting is at 2 PM.".to_string()],
+            ..UiSnapshot::default()
+        };
+
+        hud.hydrate_from_snapshot(&snap);
+
+        assert_eq!(hud.active_mic_name, "MacBook Pro Microphone");
+        assert_eq!(hud.timeline.len(), 2);
+        assert_eq!(hud.timeline[0].utterances.len(), 1);
+        assert_eq!(
+            hud.timeline[0].utterances[0].words.join(" "),
+            "Hey Mimir, check my calendar"
+        );
+        assert_eq!(
+            hud.timeline[1]
+                .assistant_replies
+                .first()
+                .map(|r| r.streamed_text.as_str()),
+            Some("Next meeting is at 2 PM.")
+        );
     }
 }

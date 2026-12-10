@@ -30,8 +30,7 @@ use mimir_connectors::{
     ObsidianVaultConnector,
 };
 use mimir_core::{
-    AudioEvent, ContextConnector, ContextQuery, EventBus, MimirConfig, MimirEvent, MimirStore,
-    RetrievalMode,
+    ContextConnector, ContextQuery, EventBus, MimirConfig, MimirEvent, MimirStore, RetrievalMode,
 };
 use mimir_guard::SpeechGuard;
 use mimir_ipc::{BridgeConfig, ClientKind, IpcClientBridge};
@@ -221,19 +220,11 @@ fn main() -> Result<()> {
         .recv_timeout(Duration::from_millis(DAEMON_AUTOSTART_TIMEOUT_MS + 30_000))
         .map_err(|_| anyhow::anyhow!("the mimird attach thread did not report back"))??;
 
-    // Hydrate the essentials from the daemon's `UiSnapshot` so the HUD shows
-    // the live mic / context state immediately on attach (full event history
-    // streams in live from here on).
-    bus.publish(MimirEvent::ContextChanged(snap.context.clone()));
-    bus.publish(MimirEvent::Audio(AudioEvent::DeviceAttached {
-        device_uid: "hydrated-from-snapshot".to_string(),
-        display_name: snap.active_mic_name.clone(),
-        sample_rate: 48_000,
-    }));
     tracing::info!(
         snapshot_revision = snap.revision,
         active_mic = %snap.active_mic_name,
-        "hydrated from mimird UiSnapshot"
+        transcript_rows = snap.transcript_rows.len(),
+        "hydrating HUD from mimird UiSnapshot"
     );
 
     let available_mics: Vec<String> = list_hardware_input_devices()
@@ -247,12 +238,13 @@ fn main() -> Result<()> {
     // startup stays quietly in the menu bar without popping the HUD
     // (`SPEC-07`, `REQ-UI-08`).
     let start_pinned = (cfg.ui.start_pinned || force_open) && !background_mode;
-    mimir_ui::launch_menubar_hud(
+    mimir_ui::launch_menubar_hud_with_snapshot(
         bus,
         cfg.ui.width,
         cfg.ui.height,
         start_pinned,
         available_mics,
+        Some(snap),
     );
     Ok(())
 }
