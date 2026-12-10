@@ -403,6 +403,13 @@ struct BrainMutableState {
     block_seq: u64,
 }
 
+/// Per-connector timeout for ambient context prefetch (`SPEC-05` §5): bounds
+/// slow or stalled network/CLI connectors so they never hold back healthy
+/// sibling results or stall live transcription.
+const AMBIENT_PREFETCH_CONNECTOR_TIMEOUT_MS: u64 = 2_000;
+/// Maximum concurrent background ambient prefetch batches in live daemon mode.
+const MAX_CONCURRENT_BACKGROUND_PREFETCHES: usize = 2;
+
 /// Core sliding-window, event-driven batching, and ADHD Context Reel engine (`SPEC-04`).
 pub struct SlidingWindowBrain {
     cfg: BrainConfig,
@@ -412,6 +419,8 @@ pub struct SlidingWindowBrain {
     guard: Arc<SpeechGuard>,
     bus: EventBus,
     store: Option<MimirStore>,
+    background_prefetch: bool,
+    prefetch_slots: Arc<tokio::sync::Semaphore>,
     state: Mutex<BrainMutableState>,
 }
 
@@ -432,6 +441,10 @@ impl SlidingWindowBrain {
             guard,
             bus,
             store: None,
+            background_prefetch: false,
+            prefetch_slots: Arc::new(tokio::sync::Semaphore::new(
+                MAX_CONCURRENT_BACKGROUND_PREFETCHES,
+            )),
             state: Mutex::new(BrainMutableState {
                 hot_window: VecDeque::new(),
                 warm_window: WarmWindowState::default(),
@@ -453,6 +466,15 @@ impl SlidingWindowBrain {
     /// rolling compacted episodes (`SPEC-04` §4, `REQ-BRN-06`).
     pub fn with_store(mut self, store: MimirStore) -> Self {
         self.store = Some(store);
+        self
+    }
+
+    /// Runs ambient connector prefetch (`ContextItemsSurfaced`) on a bounded
+    /// background Tokio task instead of blocking `ingest_utterance` /
+    /// `on_quiet_tick` (enabled in live `mimird`; defaults to `false` so
+    /// deterministic tests and `mimir-eval` remain strictly synchronous).
+    pub fn with_background_prefetch(mut self, enabled: bool) -> Self {
+        self.background_prefetch = enabled;
         self
     }
 
@@ -764,16 +786,30 @@ impl SlidingWindowBrain {
         }
 
         // Asynchronous deduplicated prefetch across configured connectors (`SPEC-05`, `AC-017`).
-        for (q, anchors) in anchored_prefetches.into_iter().take(2) {
-            let items = self.prefetch_topic(&q, ctx).await;
-            if !items.is_empty() {
-                self.bus
-                    .publish(MimirEvent::Brain(BrainEvent::ContextItemsSurfaced {
-                        topic: q,
-                        // v1.1: chronological block anchor (`REQ-BRN-08`).
-                        utterance_ids: anchors,
-                        items,
-                    }));
+        let prefetches: Vec<(String, Vec<UtteranceId>)> =
+            anchored_prefetches.into_iter().take(2).collect();
+        if !prefetches.is_empty() {
+            if self.background_prefetch {
+                let connectors = self.connectors.clone();
+                let guard = self.guard.clone();
+                let bus = self.bus.clone();
+                let ctx_owned = ctx.clone();
+                let slots = self.prefetch_slots.clone();
+                tokio::spawn(async move {
+                    let Ok(_permit) = slots.acquire_owned().await else {
+                        return;
+                    };
+                    run_parallel_prefetches(connectors, guard, bus, ctx_owned, prefetches).await;
+                });
+            } else {
+                run_parallel_prefetches(
+                    self.connectors.clone(),
+                    self.guard.clone(),
+                    self.bus.clone(),
+                    ctx.clone(),
+                    prefetches,
+                )
+                .await;
             }
         }
 
@@ -912,41 +948,6 @@ impl SlidingWindowBrain {
             .collect();
         self.guard
             .sanitize_outbound(&deterministic_running_summary(&texts))
-    }
-
-    async fn prefetch_topic(&self, query: &str, ctx: &SituationalContext) -> Vec<ContextItem> {
-        let attendees = ctx
-            .active_meeting
-            .as_ref()
-            .map(|m| m.attendees.clone())
-            .unwrap_or_default();
-        let cq = ContextQuery {
-            query_text: self.guard.sanitize_outbound(query),
-            entities: vec![query.to_string()],
-            attendees,
-            account_profile: None,
-            max_results: 3,
-            mode: RetrievalMode::AmbientPrefetch,
-            recency_days: Some(30),
-        };
-        let mut hits = Vec::new();
-        for conn in &self.connectors {
-            if !conn.is_configured() {
-                continue;
-            }
-            if let Ok(mut res) = conn.search(&cq).await {
-                // Enforce ambient relevance floor >= 0.70 (`SPEC-05` §5).
-                res.retain(|item| item.relevance_score >= 0.70);
-                hits.append(&mut res);
-            }
-        }
-        hits.sort_by(|a, b| {
-            b.relevance_score
-                .partial_cmp(&a.relevance_score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-        hits.truncate(3);
-        hits
     }
 
     /// Enforces the dual-horizon bounds and folds every evicted cold-horizon
@@ -1581,6 +1582,310 @@ mod tests {
         );
         assert_eq!(deltas.concat(), markdown, "deltas must concatenate to the original");
     }
+
+    struct SlowMockConnector {
+        id: &'static str,
+        source: mimir_core::ContextSource,
+        delay_ms: u64,
+        hang: bool,
+        title: String,
+    }
+
+    #[async_trait::async_trait]
+    impl ContextConnector for SlowMockConnector {
+        fn id(&self) -> &str {
+            self.id
+        }
+
+        fn source(&self) -> mimir_core::ContextSource {
+            self.source.clone()
+        }
+
+        fn is_configured(&self) -> bool {
+            true
+        }
+
+        async fn health_check(&self) -> mimir_core::ConnectorHealth {
+            mimir_core::ConnectorHealth::Healthy
+        }
+
+        async fn search(&self, _query: &ContextQuery) -> Result<Vec<ContextItem>> {
+            if self.hang {
+                std::future::pending::<()>().await;
+                unreachable!();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(self.delay_ms)).await;
+            Ok(vec![ContextItem {
+                id: format!("id-{}", self.title),
+                source: self.source.clone(),
+                title: self.title.clone(),
+                snippet: GuardedText::__new_from_speech_guard(
+                    format!("Hit from {}", self.title),
+                    Vec::new(),
+                ),
+                updated_at_ms: Some(1_000),
+                relevance_score: 0.90,
+                open_target: mimir_core::OpenTarget::None,
+                metadata: serde_json::json!({}),
+            }])
+        }
+
+        async fn fetch_detail(&self, _item_id: &str, _max_chars: usize) -> Result<GuardedText> {
+            Ok(GuardedText::default())
+        }
+    }
+
+    #[tokio::test]
+    async fn ambient_prefetch_fans_out_connectors_in_parallel_and_survives_slow_connector() {
+        let bus = EventBus::new(128);
+        let mut rx = bus.subscribe();
+        let store = MimirStore::open_in_memory().unwrap();
+        let guard = Arc::new(SpeechGuard::default());
+        let policy = Arc::new(PolicyGate::new(
+            ActionsConfig::default(),
+            Arc::new(RecordingActionExecutor::default()),
+            store,
+            bus.clone(),
+        ));
+        let connectors: Vec<Arc<dyn ContextConnector>> = vec![
+            Arc::new(SlowMockConnector {
+                id: "obsidian",
+                source: mimir_core::ContextSource::Obsidian,
+                delay_ms: 150,
+                hang: false,
+                title: "Obsidian Note".to_string(),
+            }),
+            Arc::new(SlowMockConnector {
+                id: "gmail",
+                source: mimir_core::ContextSource::Gmail,
+                delay_ms: 150,
+                hang: false,
+                title: "Gmail Thread".to_string(),
+            }),
+            Arc::new(SlowMockConnector {
+                id: "slmrs",
+                source: mimir_core::ContextSource::Slmrs,
+                delay_ms: 0,
+                hang: true,
+                title: "Hanging Connector".to_string(),
+            }),
+        ];
+        let skill_runner = Arc::new(SkillRunner::new(
+            Arc::new(SkillRegistry::new()),
+            policy,
+            connectors.clone(),
+            guard.clone(),
+            bus.clone(),
+        ));
+        let router = Arc::new(LlmRouter::new(
+            Arc::new(LocalHeuristicLlmProvider),
+            Arc::new(LocalHeuristicLlmProvider),
+        ));
+        let cfg = BrainConfig {
+            batch_word_threshold: 4,
+            ..BrainConfig::default()
+        };
+        let brain = SlidingWindowBrain::new(cfg, router, skill_runner, connectors, guard.clone(), bus);
+
+        let t0 = std::time::Instant::now();
+        let res = tokio::time::timeout(
+            std::time::Duration::from_millis(3_200),
+            brain.ingest_utterance(
+                UtteranceId::new(),
+                guard.sanitize_outbound("Checking Panther Lake Kubernetes cluster status today"),
+                false,
+                AddressingClass::SoloSpeech,
+                90,
+                &SituationalContext::default(),
+                &[],
+                50_000,
+            ),
+        )
+        .await;
+        assert!(
+            res.is_ok(),
+            "ambient prefetch must bound hanging connectors and not stall (elapsed {:?})",
+            t0.elapsed()
+        );
+        res.unwrap().unwrap();
+
+        let mut surfaced_titles = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            if let MimirEvent::Brain(BrainEvent::ContextItemsSurfaced { items, .. }) = ev {
+                for item in items {
+                    surfaced_titles.push(item.title);
+                }
+            }
+        }
+        assert!(
+            surfaced_titles.iter().any(|t| t == "Obsidian Note")
+                && surfaced_titles.iter().any(|t| t == "Gmail Thread"),
+            "healthy connectors must still surface despite hanging sibling: {surfaced_titles:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn background_prefetch_does_not_block_subsequent_utterance_or_direct_ask() {
+        let bus = EventBus::new(128);
+        let mut rx = bus.subscribe();
+        let store = MimirStore::open_in_memory().unwrap();
+        let guard = Arc::new(SpeechGuard::default());
+        let policy = Arc::new(PolicyGate::new(
+            ActionsConfig::default(),
+            Arc::new(RecordingActionExecutor::default()),
+            store,
+            bus.clone(),
+        ));
+        let connectors: Vec<Arc<dyn ContextConnector>> = vec![Arc::new(SlowMockConnector {
+            id: "slow-gws",
+            source: mimir_core::ContextSource::Gmail,
+            delay_ms: 450,
+            hang: false,
+            title: "Delayed Gmail Context".to_string(),
+        })];
+        let skill_runner = Arc::new(SkillRunner::new(
+            Arc::new(SkillRegistry::new()),
+            policy,
+            connectors.clone(),
+            guard.clone(),
+            bus.clone(),
+        ));
+        let router = Arc::new(LlmRouter::new(
+            Arc::new(LocalHeuristicLlmProvider),
+            Arc::new(LocalHeuristicLlmProvider),
+        ));
+        let cfg = BrainConfig {
+            batch_word_threshold: 4,
+            ..BrainConfig::default()
+        };
+        let brain = SlidingWindowBrain::new(cfg, router, skill_runner, connectors, guard.clone(), bus)
+            .with_background_prefetch(true);
+
+        let t0 = std::time::Instant::now();
+        brain
+            .ingest_utterance(
+                UtteranceId::new(),
+                guard.sanitize_outbound("Checking Panther Lake deployment status right now"),
+                false,
+                AddressingClass::SoloSpeech,
+                90,
+                &SituationalContext::default(),
+                &[],
+                60_000,
+            )
+            .await
+            .unwrap();
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_millis(200),
+            "background prefetch mode must return immediately without awaiting slow connectors (took {elapsed:?})"
+        );
+
+        // Background task still surfaces the context cards asynchronously.
+        let mut found = false;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(std::time::Duration::from_millis(100), rx.recv()).await {
+                Ok(Ok(MimirEvent::Brain(BrainEvent::ContextItemsSurfaced { items, .. }))) => {
+                    if items.iter().any(|i| i.title == "Delayed Gmail Context") {
+                        found = true;
+                        break;
+                    }
+                }
+                Ok(Ok(_)) => continue,
+                _ => continue,
+            }
+        }
+        assert!(found, "background prefetch must still surface context items asynchronously");
+    }
+}
+
+/// Fans out a single ambient topic query across all configured connectors
+/// concurrently, enforcing [`AMBIENT_PREFETCH_CONNECTOR_TIMEOUT_MS`] per
+/// connector so one slow source never delays sibling results.
+async fn prefetch_topic_parallel(
+    connectors: &[Arc<dyn ContextConnector>],
+    guard: &SpeechGuard,
+    query: &str,
+    ctx: &SituationalContext,
+) -> Vec<ContextItem> {
+    let attendees = ctx
+        .active_meeting
+        .as_ref()
+        .map(|m| m.attendees.clone())
+        .unwrap_or_default();
+    let cq = Arc::new(ContextQuery {
+        query_text: guard.sanitize_outbound(query),
+        entities: vec![query.to_string()],
+        attendees,
+        account_profile: None,
+        max_results: 3,
+        mode: RetrievalMode::AmbientPrefetch,
+        recency_days: Some(30),
+    });
+
+    let mut tasks = tokio::task::JoinSet::new();
+    let per_conn_timeout = std::time::Duration::from_millis(AMBIENT_PREFETCH_CONNECTOR_TIMEOUT_MS);
+    for conn in connectors {
+        if !conn.is_configured() {
+            continue;
+        }
+        let conn = conn.clone();
+        let cq = cq.clone();
+        tasks.spawn(async move {
+            match tokio::time::timeout(per_conn_timeout, conn.search(&cq)).await {
+                Ok(Ok(mut res)) => {
+                    // Enforce ambient relevance floor >= 0.70 (`SPEC-05` §5).
+                    res.retain(|item| item.relevance_score >= 0.70);
+                    res
+                }
+                Ok(Err(_)) | Err(_) => Vec::new(),
+            }
+        });
+    }
+
+    let mut hits = Vec::new();
+    while let Some(joined) = tasks.join_next().await {
+        if let Ok(mut res) = joined {
+            hits.append(&mut res);
+        }
+    }
+    hits.sort_by(|a, b| {
+        b.relevance_score
+            .partial_cmp(&a.relevance_score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    hits.truncate(3);
+    hits
+}
+
+/// Executes multiple anchored ambient prefetch queries concurrently and
+/// publishes each non-empty `ContextItemsSurfaced` batch as soon as it lands.
+async fn run_parallel_prefetches(
+    connectors: Vec<Arc<dyn ContextConnector>>,
+    guard: Arc<SpeechGuard>,
+    bus: EventBus,
+    ctx: SituationalContext,
+    prefetches: Vec<(String, Vec<UtteranceId>)>,
+) {
+    let mut query_tasks = tokio::task::JoinSet::new();
+    for (q, anchors) in prefetches {
+        let connectors = connectors.clone();
+        let guard = guard.clone();
+        let ctx = ctx.clone();
+        let bus = bus.clone();
+        query_tasks.spawn(async move {
+            let items = prefetch_topic_parallel(&connectors, &guard, &q, &ctx).await;
+            if !items.is_empty() {
+                bus.publish(MimirEvent::Brain(BrainEvent::ContextItemsSurfaced {
+                    topic: q,
+                    utterance_ids: anchors,
+                    items,
+                }));
+            }
+        });
+    }
+    while query_tasks.join_next().await.is_some() {}
 }
 
 #[cfg(test)]

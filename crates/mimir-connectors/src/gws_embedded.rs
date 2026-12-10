@@ -797,9 +797,9 @@ impl ContextConnector for GoogleWorkspaceCrateConnector {
         let profile = query.account_profile.as_deref();
         let mut items = Vec::new();
 
-        // 1. Drive search for Docs & Sheets via the `drive` -> `files.list` helper.
-        let drive_files = self
-            .list_drive_files(
+        // Query Drive (Docs & Sheets) and Gmail concurrently to halve network latency.
+        let (drive_res, gmail_res) = tokio::join!(
+            self.list_drive_files(
                 profile,
                 Some(q),
                 &[
@@ -807,10 +807,11 @@ impl ContextConnector for GoogleWorkspaceCrateConnector {
                     "application/vnd.google-apps.spreadsheet",
                 ],
                 query.max_results,
-            )
-            .await
-            .unwrap_or_default();
-        for f in drive_files {
+            ),
+            self.list_gmail_messages(q, profile, 2),
+        );
+
+        for f in drive_res.unwrap_or_default() {
             let is_sheet = f.mime_type.contains("spreadsheet");
             let source = if is_sheet {
                 ContextSource::GoogleSheets
@@ -838,12 +839,7 @@ impl ContextConnector for GoogleWorkspaceCrateConnector {
             });
         }
 
-        // 2. Gmail recent threads matching query via the `gmail` -> `messages.list` helper.
-        let gmail_messages = self
-            .list_gmail_messages(q, profile, 2)
-            .await
-            .unwrap_or_default();
-        for m in gmail_messages {
+        for m in gmail_res.unwrap_or_default() {
             let subject = if m.subject.trim().is_empty() {
                 format!("Gmail Thread {}", m.id)
             } else {
