@@ -33,6 +33,8 @@ pub trait SttEngine: Send + Sync {
     fn unload_if_idle(&self, _now_ms: i64, _idle_timeout_ms: i64) -> bool {
         false
     }
+    /// Live-applies runtime STT tuning (AGC gain cap, streaming partial stride).
+    fn apply_runtime_tuning(&self, _tuning: &crate::config::RuntimeAudioTuning) {}
 }
 
 #[async_trait]

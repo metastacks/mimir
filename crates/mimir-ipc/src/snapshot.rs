@@ -96,6 +96,10 @@ impl SnapshotReducer {
                 self.snapshot.menu_bar_state = *state;
                 changed = true;
             }
+            MimirEvent::AudioTuningUpdated(tuning) => {
+                self.snapshot.audio_tuning = tuning.clone();
+                changed = true;
+            }
             MimirEvent::Ui(command) => self.fold_ui_command(command, &mut changed),
             MimirEvent::Addressing(_) | MimirEvent::ActionExecuted { .. } => {}
         }

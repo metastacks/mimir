@@ -13,7 +13,7 @@
 
 use anyhow::{Context, Result};
 use chrono::{TimeZone, Utc};
-use mimir_core::config::AudioConfig;
+use mimir_core::config::{AudioConfig, RuntimeAudioTuning};
 use mimir_core::{
     AudioEvent, EventBus, MimirEvent, MimirStore, RecordingMode, UtteranceId,
 };
@@ -130,6 +130,8 @@ impl DeviceSelector {
 /// Pluggable Voice Activity Detector (`SPEC-01`).
 pub trait VadDetector: Send {
     fn speech_probability(&mut self, frame_512: &[f32]) -> f32;
+    /// Live-applies runtime VAD floor/SNR tuning parameters (`SPEC-07`).
+    fn apply_tuning(&mut self, _tuning: &RuntimeAudioTuning) {}
 }
 
 /// Ultra-low-power two-stage acoustic VAD (Stage 0 absolute + adaptive room noise floor
@@ -138,6 +140,8 @@ pub trait VadDetector: Send {
 pub struct EnergySpectralVad {
     noise_floor_rms: f32,
     initialized: bool,
+    floor_rms: f32,
+    snr_min: f32,
 }
 
 impl Default for EnergySpectralVad {
@@ -145,28 +149,49 @@ impl Default for EnergySpectralVad {
         Self {
             noise_floor_rms: 0.006,
             initialized: false,
+            floor_rms: 0.012,
+            snr_min: 3.0,
         }
     }
 }
 
+impl EnergySpectralVad {
+    /// Constructs a detector initialized with runtime-tunable floor & SNR settings.
+    pub fn from_tuning(tuning: &RuntimeAudioTuning) -> Self {
+        let mut vad = Self::default();
+        vad.apply_tuning(tuning);
+        vad
+    }
+}
+
 impl VadDetector for EnergySpectralVad {
+    fn apply_tuning(&mut self, tuning: &RuntimeAudioTuning) {
+        let clean = tuning.sanitized();
+        self.floor_rms = clean.vad_floor_rms;
+        self.snr_min = clean.vad_snr_min;
+        let floor_cap = (self.floor_rms * 0.25).clamp(0.001, 0.003);
+        self.noise_floor_rms = self.noise_floor_rms.clamp(floor_cap, self.floor_rms * 0.5);
+    }
+
     fn speech_probability(&mut self, frame: &[f32]) -> f32 {
         if frame.is_empty() {
             return 0.0;
         }
         let sum_sq: f32 = frame.iter().map(|s| s * s).sum();
         let rms = (sum_sq / frame.len() as f32).sqrt();
+        let floor_cap = (self.floor_rms * 0.25).clamp(0.001, 0.003);
 
         if !self.initialized {
-            self.noise_floor_rms = rms.clamp(0.003, 0.025);
+            self.noise_floor_rms = rms.clamp(floor_cap, 0.025);
             self.initialized = true;
         }
 
-        // Stage 0: Absolute floor gate (~ -38 dBFS). Quiet room hum never wakes STT/GPU.
-        if rms < 0.012 {
+        // Stage 0: Absolute floor gate (default 0.012 ≈ -38.4 dBFS). Quiet room hum never wakes STT/GPU.
+        if rms < self.floor_rms {
             // Fast downward adaptation, gentle upward adaptation to track room noise cleanly.
             let alpha = if rms < self.noise_floor_rms { 0.05 } else { 0.01 };
-            self.noise_floor_rms = ((1.0 - alpha) * self.noise_floor_rms + alpha * rms).max(0.003);
+            self.noise_floor_rms =
+                ((1.0 - alpha) * self.noise_floor_rms + alpha * rms).max(floor_cap);
             return 0.02;
         }
 
@@ -188,12 +213,14 @@ impl VadDetector for EnergySpectralVad {
             0.25
         };
 
-        let snr = (rms / self.noise_floor_rms.max(0.003)).min(40.0);
-        if snr < 3.0 {
+        let snr = (rms / self.noise_floor_rms.max(floor_cap)).min(40.0);
+        if snr < self.snr_min {
             self.noise_floor_rms = (0.985 * self.noise_floor_rms + 0.015 * rms).min(0.03);
             return 0.05;
         }
-        let raw_prob = ((snr - 2.8) / 5.5).clamp(0.0, 1.0) * zcr_weight;
+        let snr_knee = (self.snr_min - 0.2).max(1.0);
+        let snr_span = (self.snr_min * (5.5 / 3.0)).max(2.0);
+        let raw_prob = ((snr - snr_knee) / snr_span).clamp(0.0, 1.0) * zcr_weight;
         raw_prob.clamp(0.0, 0.99)
     }
 }
@@ -318,6 +345,8 @@ struct CascadeGate {
     voice_run_halves: u32,
     /// Consecutive 32 ms frames at/above the energy failsafe RMS.
     energy_run_frames: u32,
+    /// Energy failsafe RMS threshold (tracks runtime `vad_floor_rms` when lowered).
+    energy_wake_rms: f32,
     /// Consecutive quiet milliseconds while awake (drives re-arm).
     quiet_run_ms: u32,
     /// `(frame, now)` pairs withheld while asleep (drop-oldest at cap).
@@ -338,6 +367,7 @@ impl CascadeGate {
             earshot: earshot::Detector::default(),
             voice_run_halves: 0,
             energy_run_frames: 0,
+            energy_wake_rms: STAGE1_ENERGY_WAKE_RMS,
             quiet_run_ms: 0,
             backlog: VecDeque::with_capacity(STAGE1_BACKLOG_CAP_FRAMES),
             s1: Stage1CascadeCounters::default(),
@@ -372,7 +402,7 @@ impl CascadeGate {
                 self.voice_run_halves = 0;
             }
         }
-        if CascadeGate::frame_rms(frame) >= STAGE1_ENERGY_WAKE_RMS {
+        if CascadeGate::frame_rms(frame) >= self.energy_wake_rms {
             self.energy_run_frames += 1;
             if self.energy_run_frames >= STAGE1_ENERGY_WAKE_FRAMES {
                 return Some(Stage1Wake::Energy);
@@ -396,7 +426,7 @@ impl CascadeGate {
         }
         if active
             || earshot_voice
-            || CascadeGate::frame_rms(frame) >= STAGE1_ENERGY_WAKE_RMS
+            || CascadeGate::frame_rms(frame) >= self.energy_wake_rms
         {
             self.quiet_run_ms = 0;
             return;
@@ -464,6 +494,8 @@ impl SpeechSegmentPipeline {
         let pre_roll_capacity =
             ((cfg.pre_roll_ms as usize) * (TARGET_SAMPLE_RATE as usize)) / 1_000;
         let archiver = audio_dir.map(|dir| OpusSegmentArchiver::new(dir, cfg.opus_bitrate_bps));
+        let mut stage1 = CascadeGate::new();
+        stage1.energy_wake_rms = cfg.vad_floor_rms.clamp(0.002, STAGE1_ENERGY_WAKE_RMS);
         Self {
             cfg,
             vad,
@@ -477,9 +509,23 @@ impl SpeechSegmentPipeline {
             consecutive_voiced_frames: 0,
             last_telemetry_ms: 0,
             last_telemetry_silent: false,
-            stage1: CascadeGate::new(),
+            stage1,
             wake_notify: AudioWakeNotify::default(),
         }
+    }
+
+    /// Live-applies runtime VAD, hysteresis, onset debounce, and hangover
+    /// endpointing settings without restarting capture (`SPEC-07`).
+    pub fn apply_runtime_tuning(&mut self, tuning: &RuntimeAudioTuning) {
+        let clean = tuning.sanitized();
+        self.cfg.vad_floor_rms = clean.vad_floor_rms;
+        self.cfg.vad_snr_min = clean.vad_snr_min;
+        self.cfg.speech_start_threshold = clean.speech_start_threshold;
+        self.cfg.speech_end_threshold = clean.speech_end_threshold;
+        self.cfg.speech_start_frames = clean.speech_start_frames;
+        self.cfg.hangover_silence_ms = clean.hangover_silence_ms;
+        self.stage1.energy_wake_rms = clean.vad_floor_rms.min(STAGE1_ENERGY_WAKE_RMS);
+        self.vad.apply_tuning(&clean);
     }
 
     /// Edge wakeup handle fired on Stage-1 asleep->awake transitions
@@ -627,8 +673,9 @@ impl SpeechSegmentPipeline {
 
             if prob >= self.cfg.speech_start_threshold {
                 self.consecutive_voiced_frames += 1;
-                // Require 5 consecutive voiced frames (160 ms) to reject brief desk taps / clicks.
-                if self.consecutive_voiced_frames >= 5 {
+                // Require N consecutive voiced frames (default 5 = 160 ms) to reject brief desk taps / clicks.
+                let min_start_frames = self.cfg.speech_start_frames.clamp(2, 15);
+                if self.consecutive_voiced_frames >= min_start_frames {
                     let utt_id = UtteranceId::new();
                     let pre_roll_ms =
                         (self.pre_roll.len() as i64 * 1_000) / i64::from(TARGET_SAMPLE_RATE);
@@ -1644,5 +1691,53 @@ mod tests {
         assert_eq!(unlinked.as_ref(), Some(ogg_path));
         assert!(!ogg_path.exists());
         assert!(store.get_audio_segment(&seg.utterance_id).unwrap().unwrap().scrubbed);
+    }
+
+    #[test]
+    fn runtime_audio_tuning_adjusts_floor_and_hangover_live() {
+        let store = MimirStore::open_in_memory().unwrap();
+        let bus = EventBus::default();
+        let mut pipe = SpeechSegmentPipeline::new(
+            AudioConfig::default(),
+            None,
+            Box::new(EnergySpectralVad::default()),
+            store,
+            bus,
+        );
+
+        // Prime noise floor with quiet room tone (0.0015 RMS).
+        let quiet = vec![0.0015f32; 16_000];
+        assert!(pipe.push_samples(&quiet, 0).unwrap().is_empty());
+
+        // Soft voice right above room floor (~0.0085 RMS = -41.4 dBFS): below default
+        // 0.012 floor gate, so default settings do not open an utterance.
+        let soft_voice = |ms: usize| -> Vec<f32> {
+            (0..16_000 * ms / 1_000)
+                .map(|i| {
+                    let t = i as f32 / 16_000.0;
+                    0.012 * (2.0 * std::f32::consts::PI * 220.0 * t).sin()
+                })
+                .collect()
+        };
+        assert!(pipe.push_samples(&soft_voice(600), 1_000).unwrap().is_empty());
+        assert!(!pipe.is_speech_active());
+
+        // Apply Soft/Desk runtime tuning live (floor 0.006 RMS, hangover 1100 ms):
+        // soft speech now triggers AND stays unbroken across an 800 ms inter-word pause!
+        pipe.apply_runtime_tuning(&RuntimeAudioTuning::preset_soft_desk());
+        assert!(pipe.push_samples(&soft_voice(500), 2_000).unwrap().is_empty());
+        assert!(pipe.is_speech_active(), "soft speech should open under Soft/Desk tuning");
+
+        // 800 ms pause (< 1100 ms hangover) must NOT prematurely endpoint the utterance.
+        let pause_800ms = vec![0.0015f32; 16_000 * 800 / 1_000];
+        let mid_segs = pipe.push_samples(&pause_800ms, 2_500).unwrap();
+        assert!(mid_segs.is_empty(), "800 ms pause should not chop utterance");
+        assert!(pipe.is_speech_active());
+
+        // Continue speaking, then 1400 ms silence finalizes as one single intact segment.
+        assert!(pipe.push_samples(&soft_voice(500), 3_300).unwrap().is_empty());
+        let end_silence = vec![0.0015f32; 16_000 * 1_400 / 1_000];
+        let done = pipe.push_samples(&end_silence, 3_800).unwrap();
+        assert_eq!(done.len(), 1);
     }
 }

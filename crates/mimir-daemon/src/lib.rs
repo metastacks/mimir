@@ -379,11 +379,16 @@ pub fn run(options: DaemonOptions) -> Result<()> {
             }
         }
 
+        let initial_tuning = cfg.runtime_audio_tuning();
+        stt.apply_runtime_tuning(&initial_tuning);
+        bus.publish(MimirEvent::AudioTuningUpdated(initial_tuning.clone()));
+
         // Auto-download & hot-swap Apple Metal Whisper model on first run (`AC-007`).
         if !cached_whisper_path.is_file() {
             let stt_boot = stt.clone();
             let bus_boot = bus.clone();
             let models_dir_boot = models_dir.clone();
+            let boot_tuning = initial_tuning.clone();
             tokio::spawn(async move {
                 bus_boot.publish(MimirEvent::Brain(BrainEvent::InterpretationNote {
                     id: EventId::new(),
@@ -398,6 +403,7 @@ pub fn run(options: DaemonOptions) -> Result<()> {
                     Ok(path) => match WhisperLocalSttEngine::new_lazy(&path) {
                         Ok(eng) => {
                             stt_boot.swap_engine(Arc::new(eng));
+                            stt_boot.apply_runtime_tuning(&boot_tuning);
                             bus_boot.publish(MimirEvent::Brain(BrainEvent::InterpretationNote {
                                 id: EventId::new(),
                                 timestamp_ms: now_unix_ms(),
@@ -466,6 +472,8 @@ pub fn run(options: DaemonOptions) -> Result<()> {
         let stt_sim = stt.clone();
         let bus_sim = bus.clone();
         let ipc_quit = ipc_shutdown.clone();
+        let mut cfg_live = cfg.clone();
+        let cfg_save_path = cfg_path.clone();
         tokio::spawn(async move {
             loop {
                 let ev = match rx.recv().await {
@@ -583,6 +591,32 @@ pub fn run(options: DaemonOptions) -> Result<()> {
                             let _ = gate_loop
                                 .resolve_prompt(&prompt_id, selected_option_id.as_deref(), now)
                                 .await;
+                        }
+                        UiCommand::UpdateAudioTuning { tuning, persist } => {
+                            let clean = tuning.sanitized();
+                            stt_sim.apply_runtime_tuning(&clean);
+                            cfg_live.apply_runtime_audio_tuning(&clean);
+                            bus_sim.publish(MimirEvent::AudioTuningUpdated(clean.clone()));
+                            tracing::info!(
+                                floor_rms = clean.vad_floor_rms,
+                                snr_min = clean.vad_snr_min,
+                                start_thr = clean.speech_start_threshold,
+                                end_thr = clean.speech_end_threshold,
+                                start_frames = clean.speech_start_frames,
+                                hangover_ms = clean.hangover_silence_ms,
+                                agc_max = clean.agc_max_gain,
+                                partial_ms = clean.partial_stride_ms,
+                                persist,
+                                "Applied runtime audio/VAD/STT tuning"
+                            );
+                            if persist {
+                                if let Err(err) = cfg_live.save(&cfg_save_path) {
+                                    tracing::warn!(
+                                        "Failed persisting audio tuning to {}: {err}",
+                                        cfg_save_path.display()
+                                    );
+                                }
+                            }
                         }
                         UiCommand::OpenContextTarget(target) => match target {
                             OpenTarget::Url(url) | OpenTarget::AppDeepLink(url) => {
@@ -713,7 +747,7 @@ pub fn run(options: DaemonOptions) -> Result<()> {
         let mut pipeline = SpeechSegmentPipeline::new(
             cfg.audio.clone(),
             Some(data_dir.join("audio")),
-            Box::new(EnergySpectralVad::default()),
+            Box::new(EnergySpectralVad::from_tuning(&initial_tuning)),
             store.clone(),
             bus.clone(),
         );
@@ -746,6 +780,9 @@ pub fn run(options: DaemonOptions) -> Result<()> {
                 match ev {
                     MimirEvent::Guard(GuardEvent::ScrubUtteranceAudio { utterance_id }) => {
                         let _ = pipeline.scrub_utterance_audio(&utterance_id);
+                    }
+                    MimirEvent::Ui(UiCommand::UpdateAudioTuning { tuning, .. }) => {
+                        pipeline.apply_runtime_tuning(&tuning);
                     }
                     MimirEvent::Ui(UiCommand::SelectMicrophone { device_uid }) => {
                         device_selector.pinned_uid = Some(device_uid);
