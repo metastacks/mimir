@@ -29,13 +29,15 @@ use dioxus::desktop::{
 #[cfg(feature = "desktop-shell")]
 use dioxus::prelude::*;
 use mimir_core::{
-    AddressingClass, AdhdContextReel, AudioEvent, BrainEvent, ContextMode, EventBus, EventId,
-    GuardEvent, GuardedText, InteractionId, MenuBarState, MimirEvent, RedactionKind,
-    RuntimeAudioTuning, RuntimeBrainTuning, SituationalContext, SkillEvent, TranscriptEvent,
-    UiCommand, UiSnapshot, UserPromptRequest, UtteranceId,
+    AddressingClass, AdhdContextReel, AudioEvent, BrainEvent, ContextMode, ConversationState,
+    EventBus, EventId, GuardEvent, GuardedText, InteractionId, MenuBarState, MimirEvent,
+    RedactionKind, RuntimeAudioTuning, RuntimeBrainTuning, SituationalContext, SkillEvent,
+    TranscriptEvent, UiCommand, UiSnapshot, UserPromptRequest, UtteranceId,
 };
 #[cfg(feature = "desktop-shell")]
 use mimir_core::MuteState;
+#[cfg(any(feature = "desktop-shell", test))]
+use mimir_core::ThemeStability;
 use std::collections::VecDeque;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -85,6 +87,7 @@ pub struct HudStateModel {
     pub shield_notices: VecDeque<String>,
     pub active_prompt: Option<UserPromptRequest>,
     pub adhd_reel: AdhdContextReel,
+    pub conversation_state: ConversationState,
     pub breadcrumb_history: VecDeque<String>,
     /// v1.1 (`REQ-UI-10`, `AC-042`): coalesced render frame gate (`<= 20 Hz`).
     pub render_gate: RenderFrameGate,
@@ -128,6 +131,7 @@ impl Default for HudStateModel {
             shield_notices: VecDeque::new(),
             active_prompt: None,
             adhd_reel: AdhdContextReel::default(),
+            conversation_state: ConversationState::default(),
             breadcrumb_history: VecDeque::new(),
             render_gate: RenderFrameGate::default(),
             render_revision: 0,
@@ -309,6 +313,9 @@ impl HudStateModel {
                     }
                     self.adhd_reel = reel;
                 }
+                BrainEvent::ConversationStateUpdated(state) => {
+                    self.conversation_state = state;
+                }
                 BrainEvent::ContextItemsSurfaced {
                     utterance_ids,
                     items,
@@ -476,6 +483,7 @@ impl HudStateModel {
         self.audio_tuning = snap.audio_tuning.sanitized();
         self.brain_tuning = snap.brain_tuning.sanitized();
         self.adhd_reel = snap.adhd_reel.clone();
+        self.conversation_state = snap.conversation_state.clone();
         self.active_prompt = snap.active_prompt.clone();
 
         self.shield_notices.clear();
@@ -1582,6 +1590,8 @@ fn MimirHudApp() -> Element {
                         let mut pb_coal = publish_brain.clone();
                         let mut pb_reel = publish_brain.clone();
                         let mut pb_pref = publish_brain.clone();
+                        let mut pb_dwell = publish_brain.clone();
+                        let mut pb_conf = publish_brain.clone();
                         let mut pb_save = publish_brain.clone();
                         let mut pb_reset = publish_brain.clone();
                         let b_utts = b.clone();
@@ -1594,7 +1604,15 @@ fn MimirHudApp() -> Element {
                         let b_coal = b.clone();
                         let b_reel = b.clone();
                         let b_pref = b.clone();
+                        let b_dwell = b.clone();
+                        let b_conf = b.clone();
                         let b_save = b.clone();
+                        let theme_badge = match snap.conversation_state.theme_stability {
+                            ThemeStability::Idle => ("Idle", "#64748b"),
+                            ThemeStability::Forming => ("Forming", "#38bdf8"),
+                            ThemeStability::Anchored => ("Anchored", "#34d399"),
+                            ThemeStability::Shifting => ("Shifting…", "#fbbf24"),
+                        };
                         rsx! {
                             div {
                                 style: "margin-top: 8px; padding: 8px; border-radius: 8px; \
@@ -1863,7 +1881,28 @@ fn MimirHudApp() -> Element {
                                         }
                                     }
                                 } else {
-                                    // ── Sliding Context Window & Brain Tuning Tab ──
+                                    // ── Sliding Context Window & Dual-Horizon Theme Tuning Tab ──
+                                    div {
+                                        style: "padding: 5px 7px; margin-bottom: 6px; border-radius: 6px; \
+                                                background: rgba(30, 41, 59, 0.9); border: 1px solid rgba(167, 139, 250, 0.25); \
+                                                font-size: 10px; line-height: 1.35;",
+                                        div {
+                                            style: "display: flex; justify-content: space-between; align-items: center; gap: 6px;",
+                                            span {
+                                                style: "color: #ddd6fe; font-weight: 600;",
+                                                "🏛 {snap.conversation_state.long_term_theme}"
+                                            }
+                                            span {
+                                                style: "padding: 1px 5px; border-radius: 999px; background: rgba(15,23,42,0.75); \
+                                                        color: {theme_badge.1}; font-family: ui-monospace, monospace; font-size: 9.5px;",
+                                                "{theme_badge.0}"
+                                            }
+                                        }
+                                        div {
+                                            style: "color: #94a3b8; margin-top: 2px;",
+                                            "🧭 {snap.conversation_state.short_term_topic}"
+                                        }
+                                    }
                                     div {
                                         style: "display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 7px;",
                                         button {
@@ -2115,6 +2154,52 @@ fn MimirHudApp() -> Element {
                                                         let mut next = b_pref.clone();
                                                         next.prefetch_cooldown_secs = v;
                                                         pb_pref(next, false);
+                                                    }
+                                                },
+                                            }
+                                        }
+                                        // 11. Long-Term Theme Dwell Time
+                                        div {
+                                            div {
+                                                style: "display: flex; justify-content: space-between;",
+                                                span { title: "Minimum seconds an anchored long-term theme holds before shifting to a new overarching theme.", "Long-Term Theme Dwell" }
+                                                span { style: "font-family: ui-monospace, monospace; color: #f8fafc;", "{b.long_term_theme_min_dwell_secs} s" }
+                                            }
+                                            input {
+                                                r#type: "range",
+                                                min: "15",
+                                                max: "300",
+                                                step: "15",
+                                                value: "{b.long_term_theme_min_dwell_secs}",
+                                                style: "width: 100%; accent-color: #a78bfa;",
+                                                oninput: move |e| {
+                                                    if let Ok(v) = e.value().parse::<u64>() {
+                                                        let mut next = b_dwell.clone();
+                                                        next.long_term_theme_min_dwell_secs = v;
+                                                        pb_dwell(next, false);
+                                                    }
+                                                },
+                                            }
+                                        }
+                                        // 12. Long-Term Theme Shift Confirmations
+                                        div {
+                                            div {
+                                                style: "display: flex; justify-content: space-between;",
+                                                span { title: "Consecutive divergent interpretation batches required before promoting a new overarching theme.", "Theme Shift Confirmations" }
+                                                span { style: "font-family: ui-monospace, monospace; color: #f8fafc;", "{b.long_term_theme_confirmations} passes" }
+                                            }
+                                            input {
+                                                r#type: "range",
+                                                min: "1",
+                                                max: "5",
+                                                step: "1",
+                                                value: "{b.long_term_theme_confirmations}",
+                                                style: "width: 100%; accent-color: #a78bfa;",
+                                                oninput: move |e| {
+                                                    if let Ok(v) = e.value().parse::<u32>() {
+                                                        let mut next = b_conf.clone();
+                                                        next.long_term_theme_confirmations = v;
+                                                        pb_conf(next, false);
                                                     }
                                                 },
                                             }
@@ -2472,34 +2557,89 @@ fn MimirHudApp() -> Element {
                 }
             }
 
-            // ── ZONE 3: Pinned Bottom "ADHD Context Reel" (`SPEC-04`, `SPEC-07` §6, `AC-024`) ──
-            div {
-                style: "padding: 9px 12px; background: linear-gradient(180deg, rgba(30,41,59,0.96), rgba(15,23,42,0.99)); \
-                        border-top: 2px solid rgba(56, 189, 248, 0.42); flex-shrink: 0; font-size: 11.5px; line-height: 1.35;",
-                div {
-                    style: "display: flex; justify-content: space-between; gap: 6px; font-weight: 700; color: #f8fafc;",
-                    span { "🧭 NOW · {snap.adhd_reel.right_now}" }
-                }
-                div {
-                    style: "color: #94a3b8; margin-top: 3px; cursor: pointer;",
-                    onclick: move |_| {
-                        let cur = hud.read().show_breadcrumbs;
-                        hud.write().show_breadcrumbs = !cur;
-                    },
-                    "↩ FROM · {snap.adhd_reel.where_we_came_from}"
-                }
-                if snap.show_breadcrumbs && !snap.breadcrumb_history.is_empty() {
+            // ── ZONE 3: Pinned Bottom Dual-Horizon Context Panel & ADHD Context Reel (`SPEC-04`, `SPEC-07` §6, `AC-024`) ──
+            {
+                let cs = &snap.conversation_state;
+                let short_now = if cs.revision > 0 && !cs.short_term_topic.is_empty() {
+                    cs.short_term_topic.as_str()
+                } else {
+                    snap.adhd_reel.right_now.as_str()
+                };
+                let (stab_label, stab_col) = match cs.theme_stability {
+                    ThemeStability::Idle => ("Idle", "#64748b"),
+                    ThemeStability::Forming => ("Forming", "#38bdf8"),
+                    ThemeStability::Anchored => ("Anchored", "#34d399"),
+                    ThemeStability::Shifting => ("Shifting…", "#fbbf24"),
+                };
+                rsx! {
                     div {
-                        style: "margin-top: 4px; padding: 4px 8px; background: rgba(15,23,42,0.8); border-radius: 6px; color: #cbd5e1; font-size: 10.5px;",
-                        for (idx, bc) in snap.breadcrumb_history.iter().enumerate() {
-                            div { key: "{idx}", "• {bc}" }
+                        style: "padding: 9px 12px; background: linear-gradient(180deg, rgba(30,41,59,0.96), rgba(15,23,42,0.99)); \
+                                border-top: 2px solid rgba(56, 189, 248, 0.42); flex-shrink: 0; font-size: 11.5px; line-height: 1.35;",
+                        if cs.theme_stability != ThemeStability::Idle {
+                            div {
+                                style: "display: flex; justify-content: space-between; align-items: center; gap: 6px; \
+                                        margin-bottom: 4px; padding-bottom: 4px; border-bottom: 1px solid rgba(148,163,184,0.14);",
+                                span {
+                                    style: "font-weight: 700; color: #ddd6fe; font-size: 11px;",
+                                    "🏛 THEME · {cs.long_term_theme}"
+                                }
+                                span {
+                                    style: "font-size: 9.5px; padding: 1px 6px; border-radius: 999px; \
+                                            background: rgba(15,23,42,0.72); color: {stab_col}; \
+                                            font-family: ui-monospace, monospace; white-space: nowrap;",
+                                    "{stab_label}"
+                                }
+                            }
+                            if !cs.long_term_anchors.is_empty() {
+                                div {
+                                    style: "display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 4px;",
+                                    for anchor in cs.long_term_anchors.iter().take(4) {
+                                        span {
+                                            key: "{anchor}",
+                                            style: "font-size: 9.5px; padding: 1px 6px; border-radius: 999px; \
+                                                    background: rgba(167,139,250,0.16); color: #c4b5fd; \
+                                                    border: 1px solid rgba(167,139,250,0.28);",
+                                            "{anchor}"
+                                        }
+                                    }
+                                }
+                            }
                         }
-                    }
-                }
-                if !snap.adhd_reel.active_threads.is_empty() {
-                    div {
-                        style: "color: #38bdf8; margin-top: 3px; font-size: 11px;",
-                        "◦ OPEN · {snap.adhd_reel.active_threads.join(\" · \")}"
+                        div {
+                            style: "display: flex; justify-content: space-between; gap: 6px; font-weight: 700; color: #f8fafc;",
+                            span { "🧭 NOW · {short_now}" }
+                        }
+                        div {
+                            style: "color: #94a3b8; margin-top: 3px; cursor: pointer;",
+                            onclick: move |_| {
+                                let cur = hud.read().show_breadcrumbs;
+                                hud.write().show_breadcrumbs = !cur;
+                            },
+                            "↩ FROM · {snap.adhd_reel.where_we_came_from}"
+                        }
+                        if snap.show_breadcrumbs && (!snap.breadcrumb_history.is_empty() || !cs.prior_themes.is_empty()) {
+                            div {
+                                style: "margin-top: 4px; padding: 4px 8px; background: rgba(15,23,42,0.8); border-radius: 6px; color: #cbd5e1; font-size: 10.5px;",
+                                if !cs.prior_themes.is_empty() {
+                                    div {
+                                        style: "color: #c4b5fd; font-weight: 600; margin-bottom: 2px;",
+                                        "Prior Themes:"
+                                    }
+                                    for (idx, pt) in cs.prior_themes.iter().enumerate() {
+                                        div { key: "pt-{idx}", "🏛 {pt}" }
+                                    }
+                                }
+                                for (idx, bc) in snap.breadcrumb_history.iter().enumerate() {
+                                    div { key: "{idx}", "• {bc}" }
+                                }
+                            }
+                        }
+                        if !snap.adhd_reel.active_threads.is_empty() {
+                            div {
+                                style: "color: #38bdf8; margin-top: 3px; font-size: 11px;",
+                                "◦ OPEN · {snap.adhd_reel.active_threads.join(\" · \")}"
+                            }
+                        }
                     }
                 }
             }
@@ -3059,5 +3199,18 @@ mod tests {
             RuntimeBrainTuning::preset_laser_focus(),
         ));
         assert_eq!(hud.brain_tuning, RuntimeBrainTuning::preset_laser_focus());
+
+        let conv = ConversationState {
+            short_term_topic: "Checking VAD hangover".to_string(),
+            long_term_theme: "Mimir Voice Pipeline".to_string(),
+            long_term_anchors: vec!["Mimir".to_string(), "VAD".to_string()],
+            theme_stability: ThemeStability::Anchored,
+            revision: 3,
+            ..ConversationState::default()
+        };
+        hud.apply_event(MimirEvent::Brain(BrainEvent::ConversationStateUpdated(
+            conv.clone(),
+        )));
+        assert_eq!(hud.conversation_state, conv);
     }
 }

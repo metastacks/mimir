@@ -245,6 +245,71 @@ impl Default for AdhdContextReel {
     }
 }
 
+/// Stability phase of the resolved long-term conversation theme (`SPEC-04`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ThemeStability {
+    /// No conversation theme resolved yet (idle / freshly cleared).
+    #[default]
+    Idle,
+    /// Initial theme forming from the first utterance(s) in a session.
+    Forming,
+    /// Overarching theme stabilized across multiple utterances or batches.
+    Anchored,
+    /// Divergent short-term speech detected; awaiting confirmation before shifting theme.
+    Shifting,
+}
+
+/// Dual-horizon conversation state separating immediate tactical focus
+/// (**short-term topic**) from the overarching conversational arc
+/// (**long-term theme**) (`SPEC-04`, `SPEC-07`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ConversationState {
+    /// Immediate micro-topic / tactical focus of the most recent speech (<= 14 words).
+    pub short_term_topic: String,
+    /// Entities active in the immediate short-term focus (bounded <= 5).
+    pub short_term_entities: Vec<String>,
+    /// Recent short-term topic pivots (oldest first, bounded <= 5).
+    pub recent_topics: Vec<String>,
+    /// Overarching long-term conversation theme across the sliding window + episodes (<= 14 words).
+    pub long_term_theme: String,
+    /// Recurring high-weight anchor entities supporting the long-term theme (bounded <= 5).
+    pub long_term_anchors: Vec<String>,
+    /// Prior overarching themes from earlier in the session (oldest first, bounded <= 5).
+    pub prior_themes: Vec<String>,
+    /// Candidate theme currently accumulating shift confirmations when `Shifting`.
+    pub candidate_theme: Option<String>,
+    /// How many consecutive divergent passes have supported `candidate_theme`.
+    pub candidate_confirmations: u32,
+    /// Current stability phase of `long_term_theme`.
+    pub theme_stability: ThemeStability,
+    /// Monotonic revision counter bumped on every conversation-state update.
+    pub revision: u64,
+    /// Timestamp (ms) when `short_term_topic` last changed.
+    pub short_term_updated_at_ms: i64,
+    /// Timestamp (ms) when `long_term_theme` was anchored or changed.
+    pub long_term_updated_at_ms: i64,
+}
+
+impl Default for ConversationState {
+    fn default() -> Self {
+        Self {
+            short_term_topic: "Listening quietly in the background.".to_string(),
+            short_term_entities: Vec::new(),
+            recent_topics: Vec::new(),
+            long_term_theme: "No overarching theme yet".to_string(),
+            long_term_anchors: Vec::new(),
+            prior_themes: Vec::new(),
+            candidate_theme: None,
+            candidate_confirmations: 0,
+            theme_stability: ThemeStability::Idle,
+            revision: 0,
+            short_term_updated_at_ms: 0,
+            long_term_updated_at_ms: 0,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ContextSource {
     Obsidian,
@@ -447,6 +512,9 @@ pub enum BrainEvent {
         triggered_searches: Vec<String>,
     },
     AdhdReelUpdated(AdhdContextReel),
+    /// Dual-horizon conversation state update: immediate short-term topic +
+    /// hysteresis-stabilized long-term overarching theme (`SPEC-04`, `SPEC-07`).
+    ConversationStateUpdated(ConversationState),
     ContextItemsSurfaced {
         topic: String,
         /// v1.1 (`REQ-BRN-08`): Chronological block anchor — the utterances whose
@@ -563,6 +631,9 @@ pub struct UiSnapshot {
     pub active_mic_name: String,
     pub context: SituationalContext,
     pub adhd_reel: AdhdContextReel,
+    /// Dual-horizon conversation state (short-term topic + long-term theme).
+    #[serde(default)]
+    pub conversation_state: ConversationState,
     /// Bounded most-recent transcript rows (oldest first).
     pub transcript_rows: Vec<TranscriptRowSnapshot>,
     /// Bounded recent interpretation feed lines (oldest first).
@@ -596,6 +667,7 @@ impl Default for UiSnapshot {
             active_mic_name: "Default Microphone".to_string(),
             context: SituationalContext::default(),
             adhd_reel: AdhdContextReel::default(),
+            conversation_state: ConversationState::default(),
             transcript_rows: Vec::new(),
             interpretations: Vec::new(),
             context_cards: Vec::new(),

@@ -15,9 +15,9 @@ use async_trait::async_trait;
 use mimir_core::config::{BrainConfig, RuntimeBrainTuning};
 use mimir_core::{
     AddressingClass, AdhdContextReel, BlockRefinementState, BrainEvent, ContextConnector,
-    ContextItem, ContextMode, ContextQuery, EventBus, EventId, GuardedText, InteractionId,
-    LlmProvider, LlmRequest, LlmResponse, LlmTier, MimirEvent, MimirStore, RetrievalMode,
-    SituationalContext, SkillSummary, UtteranceId,
+    ContextItem, ContextMode, ContextQuery, ConversationState, EventBus, EventId, GuardedText,
+    InteractionId, LlmProvider, LlmRequest, LlmResponse, LlmTier, MimirEvent, MimirStore,
+    RetrievalMode, SituationalContext, SkillSummary, ThemeStability, UtteranceId,
 };
 use mimir_guard::SpeechGuard;
 use mimir_skills::SkillRunner;
@@ -315,7 +315,10 @@ impl LlmProvider for LocalHeuristicLlmProvider {
             let utt_lines: Vec<&str> = prompt
                 .lines()
                 .filter(|l| l.starts_with("[UTT]"))
-                .map(|l| l.trim_start_matches("[UTT]").trim())
+                .map(|l| {
+                    let body = l.trim_start_matches("[UTT]").trim();
+                    body.split_once(": ").map(|(_, rest)| rest).unwrap_or(body)
+                })
                 .collect();
             let last_line = utt_lines.last().copied().unwrap_or("Listening quietly");
             // Collect entities across the active sliding context window (newest
@@ -336,7 +339,35 @@ impl LlmProvider for LocalHeuristicLlmProvider {
                     break;
                 }
             }
+            // Count entity recurrence across the sliding window so the offline
+            // heuristic distinguishes recurring overarching theme anchors from
+            // one-off short-term mentions.
+            let mut entity_counts: HashMap<String, (String, usize)> = HashMap::new();
+            for line in &utt_lines {
+                let mut seen_in_line: Vec<String> = Vec::new();
+                for ent in extract_capitalized_entities(line) {
+                    let key = ent.to_ascii_lowercase();
+                    if !seen_in_line.contains(&key) {
+                        seen_in_line.push(key.clone());
+                        let entry = entity_counts.entry(key).or_insert((ent, 0));
+                        entry.1 += 1;
+                    }
+                }
+            }
+            let mut ranked_anchors: Vec<(String, usize)> = entity_counts.into_values().collect();
+            ranked_anchors.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
             let right_now = truncate_words(last_line, 12);
+            let long_term_theme = if ranked_anchors.first().map(|(_, c)| *c >= 2).unwrap_or(false) {
+                let top: Vec<String> = ranked_anchors
+                    .iter()
+                    .take(2)
+                    .map(|(name, _)| name.clone())
+                    .collect();
+                top.join(" · ")
+            } else {
+                right_now.clone()
+            };
             let open_loop = if last_line.contains('?') {
                 vec![truncate_words(last_line, 10)]
             } else if let Some(first_ent) = entities.first() {
@@ -347,6 +378,8 @@ impl LlmProvider for LocalHeuristicLlmProvider {
             let json = serde_json::json!({
                 "unchanged": false,
                 "topic": right_now,
+                "short_term_topic": right_now,
+                "long_term_theme": long_term_theme,
                 "entities": entities,
                 "open_loops": open_loop,
                 "running_summary": deterministic_running_summary(&utt_lines),
@@ -377,6 +410,12 @@ struct AmbientPassOutput {
     unchanged: bool,
     #[serde(default)]
     topic: String,
+    /// Immediate micro-topic / tactical focus (falls back to `topic` when omitted).
+    #[serde(default)]
+    short_term_topic: String,
+    /// Overarching long-term conversation theme across the sliding window & episodes.
+    #[serde(default)]
+    long_term_theme: String,
     #[serde(default)]
     entities: Vec<String>,
     #[serde(default)]
@@ -408,6 +447,10 @@ struct BrainMutableState {
     hot_window: VecDeque<WindowUtterance>,
     warm_window: WarmWindowState,
     adhd_reel: AdhdContextReel,
+    conversation_state: ConversationState,
+    /// Decaying entity salience (`lower_key -> (display_label, weight)`) driving
+    /// long-term theme anchor resolution across multi-utterance windows.
+    entity_salience: HashMap<String, (String, f32)>,
     pending_utterance_ids: Vec<UtteranceId>,
     pending_words: usize,
     first_buffered_at_ms: Option<i64>,
@@ -461,6 +504,8 @@ impl SlidingWindowBrain {
             block_coalesce_window_ms: cfg.block_coalesce_window_ms,
             adhd_reel_min_update_interval_ms: cfg.adhd_reel_min_update_interval_ms,
             prefetch_cooldown_secs: cfg.prefetch_cooldown_secs,
+            long_term_theme_min_dwell_secs: cfg.long_term_theme_min_dwell_secs,
+            long_term_theme_confirmations: cfg.long_term_theme_confirmations,
         }
         .sanitized();
         Self {
@@ -479,6 +524,8 @@ impl SlidingWindowBrain {
                 hot_window: VecDeque::new(),
                 warm_window: WarmWindowState::default(),
                 adhd_reel: AdhdContextReel::default(),
+                conversation_state: ConversationState::default(),
+                entity_salience: HashMap::new(),
                 pending_utterance_ids: Vec::new(),
                 pending_words: 0,
                 first_buffered_at_ms: None,
@@ -529,6 +576,15 @@ impl SlidingWindowBrain {
         self.state.lock().expect("brain lock").adhd_reel.clone()
     }
 
+    /// Current dual-horizon conversation state (short-term topic + long-term theme).
+    pub fn current_conversation_state(&self) -> ConversationState {
+        self.state
+            .lock()
+            .expect("brain lock")
+            .conversation_state
+            .clone()
+    }
+
     pub fn last_prompt_token_estimate(&self) -> usize {
         self.state
             .lock()
@@ -571,10 +627,12 @@ impl SlidingWindowBrain {
     /// batch, prefetch deduplication cache, and carried-over episodes so fresh
     /// speech starts with an uninfluenced context slate.
     pub fn clear_context_window(&self, now_ms: i64) {
-        {
+        let cleared_state = {
             let mut st = self.state.lock().expect("brain lock");
             st.hot_window.clear();
             st.warm_window = WarmWindowState::default();
+            st.conversation_state = ConversationState::default();
+            st.entity_salience.clear();
             st.recent_episode_summaries.clear();
             st.pending_utterance_ids.clear();
             st.pending_words = 0;
@@ -583,7 +641,12 @@ impl SlidingWindowBrain {
             st.last_prompt_token_estimate = 0;
             st.prefetch_cooldowns.clear();
             st.active_block = None;
-        }
+            st.conversation_state.clone()
+        };
+        self.bus
+            .publish(MimirEvent::Brain(BrainEvent::ConversationStateUpdated(
+                cleared_state,
+            )));
         self.bus
             .publish(MimirEvent::Brain(BrainEvent::InterpretationNote {
                 id: EventId::new(),
@@ -744,10 +807,10 @@ impl SlidingWindowBrain {
         let guarded_prompt = self.guard.sanitize_outbound(&prompt_str);
         let req = LlmRequest {
             tier: LlmTier::FastAmbient,
-            system_prompt: "Return JSON: {\"unchanged\":bool,\"topic\":\"<=14 words\",\"entities\":[],\"open_loops\":[\"<=12 words\"],\"running_summary\":\"<=24 words running summary of the latest statement\"}".to_string(),
+            system_prompt: "Return JSON: {\"unchanged\":bool,\"topic\":\"<=14 words\",\"short_term_topic\":\"<=12 words immediate focus\",\"long_term_theme\":\"<=12 words overarching conversation theme (keep prior theme if still on same arc)\",\"entities\":[],\"open_loops\":[\"<=12 words\"],\"running_summary\":\"<=24 words running summary of the latest statement\"}".to_string(),
             user_prompt: guarded_prompt,
             expect_json: true,
-            max_output_tokens: 200,
+            max_output_tokens: 240,
         };
 
         let resp = self.router.complete(&req).await?;
@@ -755,6 +818,8 @@ impl SlidingWindowBrain {
             serde_json::from_str(&resp.content).unwrap_or(AmbientPassOutput {
                 unchanged: true,
                 topic: String::new(),
+                short_term_topic: String::new(),
+                long_term_theme: String::new(),
                 entities: Vec::new(),
                 open_loops: Vec::new(),
                 running_summary: String::new(),
@@ -762,6 +827,7 @@ impl SlidingWindowBrain {
 
         let mut queries_to_prefetch: Vec<String> = Vec::new();
         let mut emitted_reel: Option<AdhdContextReel> = None;
+        let mut emitted_conv_state: Option<ConversationState> = None;
         let mut block_refined: Option<BrainEvent> = None;
         let mut anchored_prefetches: Vec<(String, Vec<UtteranceId>)> = Vec::new();
 
@@ -790,7 +856,29 @@ impl SlidingWindowBrain {
                 }
             }
 
-            let new_topic = enforce_word_cap(&parsed.topic, 16);
+            let raw_short = if !parsed.short_term_topic.trim().is_empty() {
+                parsed.short_term_topic.as_str()
+            } else {
+                parsed.topic.as_str()
+            };
+            let new_topic = enforce_word_cap(raw_short, 16);
+            let raw_long = if !parsed.long_term_theme.trim().is_empty() {
+                parsed.long_term_theme.as_str()
+            } else {
+                new_topic.as_str()
+            };
+            let candidate_long = enforce_word_cap(raw_long, 14);
+            if !parsed.unchanged && !new_topic.is_empty() {
+                emitted_conv_state = resolve_conversation_state(
+                    &mut st,
+                    &self.guard,
+                    &new_topic,
+                    &candidate_long,
+                    &parsed.entities,
+                    now_ms,
+                );
+            }
+
             let badge = format_context_badge(ctx);
             let elapsed_since_reel = now_ms - st.adhd_reel.updated_at_ms;
             let hysteresis_ok = force_reel_update
@@ -858,6 +946,13 @@ impl SlidingWindowBrain {
 
         if let Some(event) = block_refined {
             self.bus.publish(MimirEvent::Brain(event));
+        }
+
+        if let Some(conv_state) = emitted_conv_state {
+            self.bus
+                .publish(MimirEvent::Brain(BrainEvent::ConversationStateUpdated(
+                    conv_state,
+                )));
         }
 
         if let Some(reel) = emitted_reel {
@@ -1258,6 +1353,15 @@ fn build_bounded_ambient_prompt(
         "[CTX] mode={:?} granola={} prev_topic=\"{}\"\n",
         ctx.mode, ctx.granola_active, st.adhd_reel.right_now
     ));
+    if st.conversation_state.revision > 0 {
+        out.push_str(&format!(
+            "[CONV_STATE] long_term_theme=\"{}\" stability={:?} anchors=[{}] short_term_topic=\"{}\"\n",
+            st.conversation_state.long_term_theme,
+            st.conversation_state.theme_stability,
+            st.conversation_state.long_term_anchors.join(", "),
+            st.conversation_state.short_term_topic
+        ));
+    }
     let max_eps = st.tuning.recent_episode_summaries_max;
     if max_eps > 0 && !st.recent_episode_summaries.is_empty() {
         // Recent compacted cold-horizon episodes keep evicted context reachable
@@ -1302,6 +1406,204 @@ fn format_context_badge(ctx: &SituationalContext) -> String {
         ContextMode::MeetingWrapUp => "Wrap-Up".to_string(),
         ContextMode::SoloAmbient => "Solo · Ambient".to_string(),
     }
+}
+
+/// Extracts lowercased significant content tokens (len >= 3, stop-word filtered)
+/// for deterministic overlap comparison between short-term pivots and the
+/// anchored long-term theme.
+fn significant_theme_tokens(text: &str) -> Vec<String> {
+    const STOP: &[&str] = &[
+        "the", "and", "for", "with", "that", "this", "from", "have", "about", "into", "just",
+        "your", "what", "when", "where", "they", "them", "been", "were", "will", "would", "could",
+        "should", "need", "want", "like", "make", "sure", "some", "more", "very", "also", "then",
+        "than", "here", "there", "you", "you're", "are", "was", "not", "but", "can", "let", "our",
+        "let's", "that's", "it's", "don't", "can't", "won't", "we're", "i'm", "there's", "here's",
+        "what's", "we'll", "i'll", "now", "well", "okay", "yeah", "think", "know", "going",
+        "really", "actually", "wait", "next", "starts", "start", "plan", "review",
+    ];
+    let mut tokens = Vec::new();
+    for raw in text.split(|c: char| !c.is_alphanumeric() && c != '\'') {
+        let t = raw.trim_matches('\'').to_ascii_lowercase();
+        if t.len() >= 3 && !STOP.contains(&t.as_str()) && !tokens.contains(&t) {
+            tokens.push(t);
+        }
+    }
+    tokens
+}
+
+/// Returns `true` when `candidate` remains within the same overarching theme as
+/// `current_theme` / `anchors` (exact normalized match or shared anchor/content tokens).
+fn topics_share_theme(current_theme: &str, anchors: &[String], candidate: &str) -> bool {
+    if normalize_reel_text(current_theme) == normalize_reel_text(candidate) {
+        return true;
+    }
+    let cand_tokens = significant_theme_tokens(candidate);
+    if cand_tokens.is_empty() {
+        return true;
+    }
+    let mut theme_tokens = significant_theme_tokens(current_theme);
+    for a in anchors {
+        for tok in significant_theme_tokens(a) {
+            if !theme_tokens.contains(&tok) {
+                theme_tokens.push(tok);
+            }
+        }
+    }
+    let shared = cand_tokens
+        .iter()
+        .filter(|t| theme_tokens.contains(*t))
+        .count();
+    shared > 0
+}
+
+/// Updates the dual-horizon [`ConversationState`] (immediate short-term topic +
+/// hysteresis-stabilized long-term overarching theme + decaying anchor salience)
+/// using `SpeechGuard`-sanitized text (`REQ-GRD-01`, `SPEC-04`).
+fn resolve_conversation_state(
+    st: &mut BrainMutableState,
+    guard: &SpeechGuard,
+    short_candidate: &str,
+    long_candidate: &str,
+    batch_entities: &[String],
+    now_ms: i64,
+) -> Option<ConversationState> {
+    let safe_short = guard
+        .sanitize_outbound(&enforce_word_cap(short_candidate, 14))
+        .as_str()
+        .to_string();
+    let safe_long = guard
+        .sanitize_outbound(&enforce_word_cap(long_candidate, 14))
+        .as_str()
+        .to_string();
+    if safe_short.is_empty() {
+        return None;
+    }
+
+    // 1. Decay existing entity salience and reinforce entities mentioned in this batch.
+    for (_, weight) in st.entity_salience.values_mut() {
+        *weight *= 0.85;
+    }
+    let mut safe_short_entities = Vec::new();
+    for ent in batch_entities {
+        let clean = guard.sanitize_outbound(ent).as_str().trim().to_string();
+        if clean.is_empty() {
+            continue;
+        }
+        let key = clean.to_ascii_lowercase();
+        let entry = st
+            .entity_salience
+            .entry(key)
+            .or_insert_with(|| (clean.clone(), 0.0));
+        entry.1 = (entry.1 + 1.0).min(12.0);
+        if safe_short_entities.len() < 5
+            && !safe_short_entities
+                .iter()
+                .any(|e: &String| e.eq_ignore_ascii_case(&clean))
+        {
+            safe_short_entities.push(clean);
+        }
+    }
+    st.entity_salience.retain(|_, (_, w)| *w >= 0.25);
+
+    let mut ranked_anchors: Vec<(String, f32)> = st.entity_salience.values().cloned().collect();
+    ranked_anchors.sort_by(|a, b| {
+        b.1.partial_cmp(&a.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    let next_anchors: Vec<String> = ranked_anchors
+        .into_iter()
+        .take(5)
+        .map(|(label, _)| label)
+        .collect();
+
+    // 2. Update short-term topic immediately on material change.
+    let cs = &mut st.conversation_state;
+    if cs.revision > 0
+        && !cs.short_term_topic.is_empty()
+        && normalize_reel_text(&cs.short_term_topic) != normalize_reel_text(&safe_short)
+    {
+        let prev = cs.short_term_topic.clone();
+        cs.recent_topics.push(prev);
+        while cs.recent_topics.len() > 5 {
+            cs.recent_topics.remove(0);
+        }
+    }
+    cs.short_term_topic = safe_short;
+    cs.short_term_entities = safe_short_entities;
+    cs.short_term_updated_at_ms = now_ms;
+    cs.long_term_anchors = next_anchors;
+
+    // 3. Resolve long-term theme with dwell-time + shift-confirmation hysteresis.
+    let effective_long = if safe_long.is_empty() {
+        cs.short_term_topic.clone()
+    } else {
+        safe_long
+    };
+
+    match cs.theme_stability {
+        ThemeStability::Idle => {
+            cs.long_term_theme = effective_long;
+            cs.theme_stability = ThemeStability::Forming;
+            cs.candidate_theme = None;
+            cs.candidate_confirmations = 0;
+            cs.long_term_updated_at_ms = now_ms;
+        }
+        ThemeStability::Forming | ThemeStability::Anchored | ThemeStability::Shifting => {
+            // Compare strictly against the established `long_term_theme` tokens so
+            // newly emerging candidate entities in `long_term_anchors` don't falsely
+            // glue a genuine topic shift back onto the old theme.
+            let stays_on_theme = topics_share_theme(&cs.long_term_theme, &[], &effective_long)
+                && topics_share_theme(&cs.long_term_theme, &[], &cs.short_term_topic);
+
+            if stays_on_theme {
+                cs.theme_stability = ThemeStability::Anchored;
+                cs.candidate_theme = None;
+                cs.candidate_confirmations = 0;
+            } else {
+                // Divergent topic/theme: accumulate shift confirmations.
+                let continues_candidate = cs
+                    .candidate_theme
+                    .as_deref()
+                    .map(|c| topics_share_theme(c, &[], &effective_long))
+                    .unwrap_or(false);
+                if continues_candidate {
+                    cs.candidate_confirmations = cs.candidate_confirmations.saturating_add(1);
+                    cs.candidate_theme = Some(effective_long.clone());
+                } else {
+                    cs.candidate_theme = Some(effective_long.clone());
+                    cs.candidate_confirmations = 1;
+                }
+
+                let min_dwell_ms = (st.tuning.long_term_theme_min_dwell_secs as i64) * 1_000;
+                let required_confirmations = st.tuning.long_term_theme_confirmations.max(1);
+                let dwell_elapsed = now_ms - cs.long_term_updated_at_ms >= min_dwell_ms;
+                let confirmations_met = cs.candidate_confirmations >= required_confirmations;
+
+                if confirmations_met && (dwell_elapsed || cs.theme_stability == ThemeStability::Forming) {
+                    let prev_theme = cs.long_term_theme.clone();
+                    if !prev_theme.is_empty()
+                        && normalize_reel_text(&prev_theme) != normalize_reel_text(&effective_long)
+                    {
+                        cs.prior_themes.push(prev_theme);
+                        while cs.prior_themes.len() > 5 {
+                            cs.prior_themes.remove(0);
+                        }
+                    }
+                    cs.long_term_theme = effective_long;
+                    cs.theme_stability = ThemeStability::Anchored;
+                    cs.candidate_theme = None;
+                    cs.candidate_confirmations = 0;
+                    cs.long_term_updated_at_ms = now_ms;
+                } else {
+                    cs.theme_stability = ThemeStability::Shifting;
+                }
+            }
+        }
+    }
+
+    cs.revision = cs.revision.saturating_add(1);
+    Some(cs.clone())
 }
 
 pub fn enforce_word_cap(s: &str, max_words: usize) -> String {
@@ -1970,6 +2272,145 @@ mod tests {
         brain.clear_context_window(17_000);
         assert_eq!(brain.hot_window_len(), 0);
         assert!(brain.warm_window_snapshot().active_entities.is_empty());
+        assert_eq!(
+            brain.current_conversation_state().theme_stability,
+            ThemeStability::Idle
+        );
+    }
+
+    #[tokio::test]
+    async fn dual_horizon_conversation_state_anchors_long_term_theme_across_tangents() {
+        let store = MimirStore::open_in_memory().unwrap();
+        let bus = EventBus::default();
+        let guard = Arc::new(SpeechGuard::default());
+        let registry = Arc::new(mimir_skills::SkillRegistry::new());
+        let gate = Arc::new(mimir_actions::PolicyGate::new(
+            mimir_core::config::ActionsConfig::default(),
+            Arc::new(RecordingActionExecutor::default()),
+            store.clone(),
+            bus.clone(),
+        ));
+        let runner = Arc::new(SkillRunner::new(
+            registry,
+            gate,
+            Vec::new(),
+            guard.clone(),
+            bus.clone(),
+        ));
+        let router = Arc::new(LlmRouter::new(
+            Arc::new(LocalHeuristicLlmProvider),
+            Arc::new(LocalHeuristicLlmProvider),
+        ));
+        let cfg = BrainConfig {
+            batch_word_threshold: 4,
+            long_term_theme_min_dwell_secs: 30,
+            long_term_theme_confirmations: 2,
+            ..Default::default()
+        };
+        let brain = SlidingWindowBrain::new(cfg, router, runner, Vec::new(), guard.clone(), bus);
+        let ctx = SituationalContext::default();
+
+        // 1. Initial Panther Lake discussion forms and anchors the long-term theme.
+        brain
+            .ingest_utterance(
+                UtteranceId::new(),
+                guard.sanitize_outbound("Let's review the Panther Lake enablement schedule."),
+                false,
+                AddressingClass::SoloSpeech,
+                70,
+                &ctx,
+                &[],
+                1_000,
+            )
+            .await
+            .unwrap();
+        let s1 = brain.current_conversation_state();
+        assert_eq!(s1.theme_stability, ThemeStability::Forming);
+        assert!(s1.long_term_theme.contains("Panther Lake"), "s1={s1:?}");
+
+        brain
+            .ingest_utterance(
+                UtteranceId::new(),
+                guard.sanitize_outbound("Panther Lake silicon samples arrive next Monday."),
+                false,
+                AddressingClass::SoloSpeech,
+                70,
+                &ctx,
+                &[],
+                5_000,
+            )
+            .await
+            .unwrap();
+        let s2 = brain.current_conversation_state();
+        assert_eq!(s2.theme_stability, ThemeStability::Anchored);
+        assert!(s2.long_term_theme.contains("Panther Lake"), "s2={s2:?}");
+
+        // 2. Quick off-topic tangent updates short-term topic immediately, while
+        // long-term theme stays anchored (Shifting, not hijacked!).
+        brain
+            .ingest_utterance(
+                UtteranceId::new(),
+                guard.sanitize_outbound("Wait I need to buy cat food tonight."),
+                false,
+                AddressingClass::SoloSpeech,
+                70,
+                &ctx,
+                &[],
+                12_000,
+            )
+            .await
+            .unwrap();
+        let s3 = brain.current_conversation_state();
+        assert!(s3.short_term_topic.to_ascii_lowercase().contains("cat food"));
+        assert!(
+            s3.long_term_theme.contains("Panther Lake"),
+            "single tangent must not hijack long-term theme: {s3:?}"
+        );
+        assert_eq!(s3.theme_stability, ThemeStability::Shifting);
+
+        // 3. Sustained shift to Kubernetes migration after dwell time promotes
+        // the new overarching theme and records Panther Lake in prior_themes.
+        // Narrow window first so old Panther Lake utterances age out cleanly.
+        let mut shift_tuning = brain.current_tuning();
+        shift_tuning.hot_window_max_utterances = 2;
+        brain.apply_runtime_tuning(&shift_tuning, 40_000);
+
+        brain
+            .ingest_utterance(
+                UtteranceId::new(),
+                guard.sanitize_outbound("Now let's plan the Kubernetes cluster upgrade checklist."),
+                false,
+                AddressingClass::SoloSpeech,
+                70,
+                &ctx,
+                &[],
+                45_000,
+            )
+            .await
+            .unwrap();
+        brain
+            .ingest_utterance(
+                UtteranceId::new(),
+                guard.sanitize_outbound("The Kubernetes control plane upgrade starts Friday morning."),
+                false,
+                AddressingClass::SoloSpeech,
+                70,
+                &ctx,
+                &[],
+                50_000,
+            )
+            .await
+            .unwrap();
+        let s4 = brain.current_conversation_state();
+        assert_eq!(s4.theme_stability, ThemeStability::Anchored);
+        assert!(
+            s4.long_term_theme.contains("Kubernetes"),
+            "sustained Kubernetes discussion should promote long-term theme: {s4:?}"
+        );
+        assert!(
+            s4.prior_themes.iter().any(|t| t.contains("Panther Lake")),
+            "previous overarching theme should move to prior_themes: {s4:?}"
+        );
     }
 }
 

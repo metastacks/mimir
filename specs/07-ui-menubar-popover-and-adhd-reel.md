@@ -33,7 +33,7 @@ Design a **calm, ultra-scannable, low-power user interface** centered around a s
 - `REQ-UI-03`: The Popover HUD MUST present three clearly separated zones:
   1. **Top Status & Audio Strip** (mic, live VAD/level visual, meeting/mute/Granola badges, localized build/version strip, collapsible live `⚙` Tuning drawer with two tabs — `Audio & VAD` with live dBFS/VAD readout, presets, sliders, and `Context Window` with sliding-window/batching/episode presets, sliders, `Clear Window`, and Save-to-`config.toml` — controls)
   2. **Middle Live Interpretation & Transcript Stream** (real-time STT, Mimir interpretation annotations, retrieved context cards, direct chat/actions)
-  3. **Bottom Pinned "ADHD Context Reel"** (always visible, never scrolled out of sight)
+  3. **Bottom Pinned Dual-Horizon Context Panel & "ADHD Context Reel"** (always visible, never scrolled out of sight: **🏛 THEME** long-term overarching theme + stability pill + anchor tags, **🧭 NOW** short-term topic, **↩ FROM** prior themes & topics, and **◦ OPEN** loops)
 - `REQ-UI-04`: When the Popover HUD is closed/hidden, UI rendering MUST consume **0% GPU and ~0% CPU** (no hidden animation frames or continuous re-renders; core events queue or update lightweight state snapshots only).
 - `REQ-UI-05`: `AskUser` pop-up questions (`SPEC-06`) MUST display cleanly whether the popover is open (inline elevated prompt card) or closed (non-focus-stealing top-right floating toast card beneath the menu bar icon).
 - `REQ-UI-06`: UI components MUST be authored cleanly in **Dioxus 0.7+** (per `ADR-001`) over `mimir-core`'s typed `UiSnapshot` / `UiEvent` stream so the exact same component hierarchy scales from macOS desktop → Linux tray popover → Android mobile bottom-sheet UI.
