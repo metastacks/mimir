@@ -28,7 +28,36 @@ PLIST_TEMPLATE="$MACOS_DIR/Info.plist.template"
 ENTITLEMENTS="$MACOS_DIR/entitlements.plist"
 
 VERSION=$(grep '^version' "$ROOT_DIR/Cargo.toml" | head -1 | sed 's/.*"\(.*\)".*/\1/')
-echo "Building $APP_NAME v$VERSION ($BUILD_MODE)..."
+BUILD_COUNTER_FILE="$MACOS_DIR/.build-number"
+GIT_COMMITS=$(git -C "$ROOT_DIR" rev-list --count HEAD 2>/dev/null || echo 0)
+
+if [ -z "${MIMIR_BUILD_NUMBER:-}" ]; then
+    SAVED_BUILD=0
+    if [ -f "$BUILD_COUNTER_FILE" ]; then
+        SAVED_BUILD=$(tr -dc '0-9' < "$BUILD_COUNTER_FILE")
+        SAVED_BUILD="${SAVED_BUILD:-0}"
+    fi
+    if [ "$SAVED_BUILD" -ge "$GIT_COMMITS" ]; then
+        MIMIR_BUILD_NUMBER=$((SAVED_BUILD + 1))
+    else
+        MIMIR_BUILD_NUMBER="$GIT_COMMITS"
+    fi
+    echo "$MIMIR_BUILD_NUMBER" > "$BUILD_COUNTER_FILE"
+fi
+
+MIMIR_BUILD_TIMESTAMP_UTC="${MIMIR_BUILD_TIMESTAMP_UTC:-$(date -u +%s)}"
+if [ -z "${MIMIR_GIT_SHA:-}" ]; then
+    BASE_SHA=$(git -C "$ROOT_DIR" rev-parse --short=7 HEAD 2>/dev/null || echo "nogit")
+    if [ "$BASE_SHA" != "nogit" ] && [ -n "$(git -C "$ROOT_DIR" status --porcelain 2>/dev/null)" ]; then
+        MIMIR_GIT_SHA="${BASE_SHA}-dirty"
+    else
+        MIMIR_GIT_SHA="$BASE_SHA"
+    fi
+fi
+
+export MIMIR_BUILD_NUMBER MIMIR_BUILD_TIMESTAMP_UTC MIMIR_GIT_SHA
+LOCAL_BUILD_TIME=$(date -r "$MIMIR_BUILD_TIMESTAMP_UTC" "+%b %-d, %Y %-I:%M %p %Z" 2>/dev/null || date "+%b %-d, %Y %-I:%M %p %Z")
+echo "Building $APP_NAME v$VERSION+$MIMIR_BUILD_NUMBER ($MIMIR_GIT_SHA · $LOCAL_BUILD_TIME · $BUILD_MODE)..."
 
 # Step 1: Build Apple Silicon native binaries (client + headless v1.1 daemon)
 echo "Step 1: Building $BUILD_MODE binaries (mimir client + mimird daemon)..."
@@ -69,8 +98,8 @@ if [ -d "$ROOT_DIR/plugins" ]; then
 fi
 
 # Step 5: Generate Info.plist
-echo "Step 5: Generating Info.plist..."
-sed "s/__VERSION__/$VERSION/g" "$PLIST_TEMPLATE" > "$CONTENTS_DIR/Info.plist"
+echo "Step 5: Generating Info.plist (CFBundleShortVersionString=$VERSION, CFBundleVersion=$MIMIR_BUILD_NUMBER)..."
+sed -e "s/__VERSION__/$VERSION/g" -e "s/__BUILD_NUMBER__/$MIMIR_BUILD_NUMBER/g" "$PLIST_TEMPLATE" > "$CONTENTS_DIR/Info.plist"
 
 # Step 6: Copy AppIcon.icns
 echo "Step 6: Copying app icon..."

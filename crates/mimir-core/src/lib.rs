@@ -4,6 +4,7 @@
 //! Boundary invariant (`REQ-ARCH-01`): `mimir-core` has zero UI, audio-driver, or
 //! macOS-only dependencies so it compiles across macOS, Linux, and Android.
 
+pub mod build_info;
 pub mod bus;
 pub mod config;
 pub mod events;
@@ -12,6 +13,7 @@ pub mod ids;
 pub mod store;
 pub mod traits;
 
+pub use build_info::{current_build_info, BuildInfo};
 pub use bus::EventBus;
 pub use config::MimirConfig;
 pub use events::*;

@@ -473,7 +473,7 @@ async fn handle_client(
         client_id,
         ServerFrame::HelloAck {
             protocol_version: IPC_PROTOCOL_VERSION,
-            server_version: env!("CARGO_PKG_VERSION").to_string(),
+            server_version: mimir_core::current_build_info().version_tag(),
         },
     )
     .await?;

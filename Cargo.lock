@@ -3091,7 +3091,7 @@ dependencies = [
 
 [[package]]
 name = "mimir-actions"
-version = "0.1.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3104,7 +3104,7 @@ dependencies = [
 
 [[package]]
 name = "mimir-app"
-version = "0.1.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "mimir-audio",
@@ -3123,7 +3123,7 @@ dependencies = [
 
 [[package]]
 name = "mimir-audio"
-version = "0.1.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3145,7 +3145,7 @@ dependencies = [
 
 [[package]]
 name = "mimir-brain"
-version = "0.1.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3162,7 +3162,7 @@ dependencies = [
 
 [[package]]
 name = "mimir-connectors"
-version = "0.1.0"
+version = "1.1.0"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -3189,7 +3189,7 @@ dependencies = [
 
 [[package]]
 name = "mimir-context"
-version = "0.1.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3201,10 +3201,11 @@ dependencies = [
 
 [[package]]
 name = "mimir-core"
-version = "0.1.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "chrono",
  "dirs 5.0.1",
  "rusqlite",
  "serde",
@@ -3216,7 +3217,7 @@ dependencies = [
 
 [[package]]
 name = "mimir-daemon"
-version = "0.1.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "mimir-actions",
@@ -3238,7 +3239,7 @@ dependencies = [
 
 [[package]]
 name = "mimir-eval"
-version = "0.1.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3265,7 +3266,7 @@ dependencies = [
 
 [[package]]
 name = "mimir-guard"
-version = "0.1.0"
+version = "1.1.0"
 dependencies = [
  "aho-corasick",
  "mimir-core",
@@ -3274,7 +3275,7 @@ dependencies = [
 
 [[package]]
 name = "mimir-harness"
-version = "0.1.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3299,7 +3300,7 @@ dependencies = [
 
 [[package]]
 name = "mimir-ipc"
-version = "0.1.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "mimir-core",
@@ -3311,7 +3312,7 @@ dependencies = [
 
 [[package]]
 name = "mimir-platform"
-version = "0.1.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3328,7 +3329,7 @@ dependencies = [
 
 [[package]]
 name = "mimir-skills"
-version = "0.1.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3344,7 +3345,7 @@ dependencies = [
 
 [[package]]
 name = "mimir-stt"
-version = "0.1.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3363,7 +3364,7 @@ dependencies = [
 
 [[package]]
 name = "mimir-ui"
-version = "0.1.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "dioxus",
